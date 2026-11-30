@@ -18,6 +18,12 @@ Responses）与 Claude Code（Anthropic Messages）通过同一个本地入口�
 [![语言](https://img.shields.io/badge/interface-8%20languages-4a5a68?style=flat-square)](#界面)
 [![版本](https://img.shields.io/badge/version-1.4-4a5a68?style=flat-square)](CHANGELOG.md)
 
+[![Stars](https://img.shields.io/github/stars/mazda6hk-coder/MicroGlow-Relay?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/stargazers)
+[![下载量](https://img.shields.io/github/downloads/mazda6hk-coder/MicroGlow-Relay/total?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases)
+[![最新版本](https://img.shields.io/github/v/release/mazda6hk-coder/MicroGlow-Relay?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/latest)
+
+[English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md) · [Deutsch](README.de.md) · [日本語](README.ja.md) · [ไทย](README.th.md) · [Español](README.es.md) · [한국어](README.ko.md)
+
 <img src="docs/images/social-preview-1280x640.png" alt="MicroGlow Relay — 把第三方模型，接进 Codex 与 Claude Code" width="100%">
 
 <img src="docs/images/trip-token-loop.gif" alt="Trip Token 里程表滚动，同时切换四季皮肤" width="100%">
@@ -229,4 +235,4 @@ MicroGlow Relay 是独立项目，与 OpenAI、Anthropic 无隶属、背书或�
 - 安全：<security@microglow.com.cn>（见 [SECURITY.md](SECURITY.md)）
 - 官网：<https://www.microglow.com.cn/relay>
 
-[English](README.md)
+[English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md) · [Deutsch](README.de.md) · [日本語](README.ja.md) · [ไทย](README.th.md) · [Español](README.es.md) · [한국어](README.ko.md)

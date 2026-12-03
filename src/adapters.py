@@ -520,18 +520,26 @@ def lift_tool_carriers(body):
 
 
 def dedupe_tool_declarations(tools):
-    """同名工具只保留最后一份（载体里的更新，覆盖顶层陈旧定义）。"""
+    """同名工具只保留最后一份（载体里的更新，覆盖顶层陈旧定义）。
+
+    namespace 同样要去重：Codex 会把同一份 namespace 同时放进顶层 tools 与
+    additional_tools 载体，展平后子工具名完全重复，上游直接 400
+    「Tool names must be unique」（2026-12-04 实测）。按 type+name 取身份，
+    既盖住 function/custom，也盖住 namespace。
+    """
     seen = set()
     out = []
     for tool in reversed(tools):
         if not isinstance(tool, dict):
             out.append(tool)
             continue
+        kind = tool.get("type")
         name = tool.get("name")
-        if tool.get("type") in {"function", "custom"} and isinstance(name, str) and name:
-            if name in seen:
+        if kind in {"function", "custom", "namespace"} and isinstance(name, str) and name:
+            key = (kind, name)
+            if key in seen:
                 continue
-            seen.add(name)
+            seen.add(key)
         out.append(tool)
     out.reverse()
     return out
@@ -810,11 +818,42 @@ def _chat_messages(body: dict, tools: ToolNames, profile: dict, reasoning_cache=
                 continue
             if kind in {"function_call_output", "custom_tool_call_output"}:
                 output = item.get("output", "")
+                call_id = str(item.get("call_id") or "")
+                if not isinstance(output, list):
+                    # 非数组形态保持原样：字符串直接下发，其它（少见）仍压成 JSON。
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": output if isinstance(output, str) else compact_json(output),
+                    })
+                    continue
+                # chat 协议的 tool 消息只接受文本分片（规范：only type `text`）。
+                # 因此两件事必须分开做：
+                #   * 文本分片拍平成字符串——原实现把整个数组 compact_json 成
+                #     JSON 字符串，模型看到的是外壳而不是内容；
+                #   * 图片绝不能塞进 tool content。序列化成 base64 文本后上游按
+                #     字符计费：实测一张 355KB 的 PNG 从 1.2K token 涨到 32 万
+                #     （2026-12-04 四家渠道同值，即本层所致）。
+                #     正确姿势是 tool 放文本/占位，图片另起一条 user 消息带上。
+                images = [part for part in output
+                          if isinstance(part, dict) and part.get("type") == "input_image"]
+                text = _orphan_output_text(output)
+                if images:
+                    # 去掉 _orphan_output_text 为图片补的 [image] 占位：
+                    # 图片本体在紧随其后的 user 消息里，不必再留一层文本影子。
+                    text = "\n".join(line for line in text.split("\n")
+                                     if line.strip() != "[image]").strip()
                 messages.append({
                     "role": "tool",
-                    "tool_call_id": str(item.get("call_id") or ""),
-                    "content": output if isinstance(output, str) else compact_json(output),
+                    "tool_call_id": call_id,
+                    "content": text or ("[image attached in the following message]"
+                                        if images else ""),
                 })
+                if images:
+                    messages.append({
+                        "role": "user",
+                        "content": [_image_for_chat(part) for part in images],
+                    })
                 continue
             if kind == "agent_message":
                 messages.append({"role": "user", "content": agent_message_text(item)})
@@ -861,6 +900,17 @@ def _chat_request(body: dict, profile: dict, reasoning_cache=None):
     return "", payload, names
 
 
+def _anthropic_image_block(url) -> dict:
+    """Data URL → Anthropic image 块。Chat 与 Responses 两种形态共用这一处。"""
+    if not isinstance(url, str) or not url.startswith("data:") or ";base64," not in url:
+        raise ProtocolFailure("Anthropic 图片必须是 base64 Data URL。")
+    header, data = url.split(",", 1)
+    return {
+        "type": "image",
+        "source": {"type": "base64", "media_type": header[5:].split(";", 1)[0], "data": data},
+    }
+
+
 def _anthropic_content(content):
     converted = []
     if isinstance(content, str):
@@ -869,14 +919,14 @@ def _anthropic_content(content):
         if part.get("type") in {"input_text", "output_text", "text"}:
             block = {"type": "text", "text": str(part.get("text") or "")}
         elif part.get("type") == "input_image":
-            url = str(part.get("image_url") or "")
-            if not url.startswith("data:") or ";base64," not in url:
-                raise ProtocolFailure("Anthropic 图片必须是 base64 Data URL。")
-            header, data = url.split(",", 1)
-            block = {
-                "type": "image",
-                "source": {"type": "base64", "media_type": header[5:].split(";", 1)[0], "data": data},
-            }
+            block = _anthropic_image_block(part.get("image_url"))
+        elif part.get("type") == "image_url":
+            # _chat_messages 把图片统一成 chat 形态（{"image_url": {"url": …}}），
+            # Anthropic 通道复用同一份中间消息，这里折回 image 块。
+            # 不认它 = anthropic 上游遇到任何图片都直接 ProtocolFailure。
+            holder = part.get("image_url")
+            block = _anthropic_image_block(
+                holder.get("url") if isinstance(holder, dict) else holder)
         else:
             raise ProtocolFailure(f"Anthropic 不支持内容类型：{part.get('type')}")
         # 提示缓存标记原样下发：Anthropic 上游靠它复用前缀，剥掉就是全价重算。
@@ -1501,6 +1551,12 @@ class ResponseBuilder:
             for raw_call in delta.get("tool_calls") or []:
                 fn = raw_call.get("function") or {}
                 self.add_call_delta(int(raw_call.get("index") or 0), raw_call.get("id"), fn.get("name"), fn.get("arguments"))
+            legacy = delta.get("function_call")
+            if isinstance(legacy, dict) and legacy.get("name"):
+                # 旧式单数 function_call：OpenAI 规范里是合法（deprecated）值。
+                # 不认它 = 把工具调用静默降级成纯文本，外部完全看不出是 Relay 吞的。
+                self.add_call_delta(0, legacy.get("id") or "call_legacy",
+                                    legacy.get("name"), legacy.get("arguments"))
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
 
@@ -1568,8 +1624,17 @@ class ResponseBuilder:
             self.emit("response.output_item.done", output_index=index, item=item)
             if self.reasoning and self.reasoning_cache:
                 self.reasoning_cache.put(call["id"], self.reasoning)
-        response = self.response("completed")
-        self.emit("response.completed", response=response)
+        # 规范：chat 的 finish_reason=length 表示「被 max_tokens 截断」，
+        # Responses 侧对应的终态是 status=incomplete + incomplete_details。
+        # 谎报成 completed 会让客户端把半截残句当成完整答复——实测 max_tokens=24
+        # 时吐出英文思考碎片并直接当正文交付，既不重试也不报警。
+        if self.finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+            response = self.response("incomplete")
+            response["incomplete_details"] = {"reason": "max_output_tokens"}
+            self.emit("response.incomplete", response=response)
+        else:
+            response = self.response("completed")
+            self.emit("response.completed", response=response)
         return response
 
 

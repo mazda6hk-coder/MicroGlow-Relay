@@ -10,7 +10,7 @@ Codex(OpenAI Responses)와 Claude Code(Anthropic Messages)가 하나의 로컬 �
 [![플랫폼](https://img.shields.io/badge/platform-Windows%20x64-4a5a68?style=flat-square)](#플랫폼과-요구-사항)
 [![라이선스](https://img.shields.io/badge/license-Apache--2.0-4a5a68?style=flat-square)](LICENSE)
 [![언어](https://img.shields.io/badge/interface-8%20languages-4a5a68?style=flat-square)](#인터페이스)
-[![버전](https://img.shields.io/badge/version-1.4-4a5a68?style=flat-square)](CHANGELOG.md)
+[![버전](https://img.shields.io/badge/version-1.5-4a5a68?style=flat-square)](CHANGELOG.md)
 
 [![Stars](https://img.shields.io/github/stars/mazda6hk-coder/MicroGlow-Relay?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/stargazers)
 [![다운로드](https://img.shields.io/github/downloads/mazda6hk-coder/MicroGlow-Relay/total?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases)

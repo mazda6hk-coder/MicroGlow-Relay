@@ -3,6 +3,57 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.5] - 2026-12-04
+
+Chat Completions adapter brought into line with the protocol specification.
+Five concrete deviations were found by comparing the adapter against the
+OpenAI Chat Completions reference and confirmed against live upstreams.
+
+### Fixed
+
+- **Images returned by a tool were stringified into the tool message.** The
+  Chat Completions spec allows only text content parts in a `tool` message, so
+  the adapter serialised the whole result array with `compact_json`, base64
+  image included, and the upstream billed it as text. Measured on a live
+  upstream with one 355 KB PNG: 324,462 prompt tokens before, 1,035 after.
+  Images now travel in a `tool` placeholder plus a following `user` message,
+  which is the shape the spec intends and which upstreams read as an image.
+- **Tool-result text arrays were JSON-encoded instead of flattened.** The
+  model was shown `[{"type":"input_text","text":...}]` rather than the output
+  itself. Arrays are now flattened with the same helper already used for
+  orphan outputs.
+- **Legacy `delta.function_call` was dropped silently.** The spec still lists
+  `function_call` as a valid (deprecated) `finish_reason` and delta form. An
+  upstream using it produced a text-only turn with no error, no log entry and
+  no usage anomaly — indistinguishable, from the outside, from a model that
+  simply declined to act.
+- **`finish_reason: "length"` was reported as `completed`.** Chat signals
+  truncation with `length`; the Responses equivalent is `status: "incomplete"`
+  with `incomplete_details`. Relaying the truncated turn as `completed` made
+  clients treat a half sentence as a finished answer (with `max_tokens: 24`
+  the model emitted an English reasoning fragment that became the reply).
+- **Duplicate namespace declarations reached the upstream.** When Codex sends
+  the same namespace both at the top level and inside `additional_tools`, the
+  flattened child names collided and the upstream rejected the request with
+  `Tool names must be unique`. De-duplication now covers `namespace`, not just
+  `function` and `custom`.
+- **Anthropic upstreams rejected `image_url` content parts.** The Chat and
+  Anthropic paths share one intermediate message shape; the Anthropic converter
+  only understood `input_image`, so any image on that path raised a protocol
+  error. Both spellings now map to an Anthropic `image` block, and a tool-result
+  image merges into the accompanying `tool_result` turn.
+
+### Changed
+
+- None of the above alters the request shape for text-only traffic; the
+  no-image and no-tool-result paths are byte-identical to 1.4.
+
+### Tests
+
+- Added `test_chat_protocol_conformance` (15 cases, 38 assertions) covering
+  each fix plus the Anthropic round trip. Router, tool-shape, carrier,
+  namespace and orphan-output suites unchanged and green.
+
 ## [1.4] - 2026-11-24
 
 Slug stabilisation and sub-agent input adaptation.

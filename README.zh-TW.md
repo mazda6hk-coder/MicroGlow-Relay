@@ -9,7 +9,7 @@ Responses）與 Claude Code（Anthropic Messages）透過同一個本地入口�
 [![平台](https://img.shields.io/badge/platform-Windows%20x64-4a5a68?style=flat-square)](#平台與需求)
 [![授權](https://img.shields.io/badge/license-Apache--2.0-4a5a68?style=flat-square)](LICENSE)
 [![語言](https://img.shields.io/badge/interface-8%20languages-4a5a68?style=flat-square)](#介面)
-[![版本](https://img.shields.io/badge/version-1.4-4a5a68?style=flat-square)](CHANGELOG.md)
+[![版本](https://img.shields.io/badge/version-1.5-4a5a68?style=flat-square)](CHANGELOG.md)
 
 [![Stars](https://img.shields.io/github/stars/mazda6hk-coder/MicroGlow-Relay?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/stargazers)
 [![下載量](https://img.shields.io/github/downloads/mazda6hk-coder/MicroGlow-Relay/total?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases)

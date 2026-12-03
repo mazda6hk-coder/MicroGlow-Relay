@@ -10,7 +10,7 @@ und Kanal-Failover im Hintergrund.
 [![Plattform](https://img.shields.io/badge/platform-Windows%20x64-4a5a68?style=flat-square)](#plattform-und-voraussetzungen)
 [![Lizenz](https://img.shields.io/badge/license-Apache--2.0-4a5a68?style=flat-square)](LICENSE)
 [![Sprachen](https://img.shields.io/badge/interface-8%20languages-4a5a68?style=flat-square)](#oberflache)
-[![Version](https://img.shields.io/badge/version-1.4-4a5a68?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.5-4a5a68?style=flat-square)](CHANGELOG.md)
 
 [![Stars](https://img.shields.io/github/stars/mazda6hk-coder/MicroGlow-Relay?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/stargazers)
 [![Downloads](https://img.shields.io/github/downloads/mazda6hk-coder/MicroGlow-Relay/total?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases)

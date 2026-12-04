@@ -21,7 +21,7 @@ from model_names import assign_slug
 
 
 APP_NAME = "MicroGlow Relay"
-VERSION = "1.5"
+VERSION = "1.6"
 ROUTER_MODEL = "microglow-relay"
 # 形状教训缓存有效期：7 天。Codex/上游修复后自动过期，避免长期套用旧降级。
 SHAPE_LESSON_TTL = 7 * 24 * 3600

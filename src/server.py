@@ -19,8 +19,9 @@ from adapters import (AnthropicClientWriter, ProtocolFailure, ResponseBuilder,
                       adapt_reasoning_input, anthropic_error_body,
                       anthropic_message_from_response, anthropic_request_to_responses,
                       anthropic_terminal, compact_json, estimate_tokens_for_messages,
-                      prepare_request, read_sse, repair_tools_from_error,
-                      apply_lessons, lesson_actions_from_error)
+                      prepare_request, read_sse, repair_request_from_error,
+                      repair_tools_from_error, apply_lessons,
+                      lesson_actions_from_error)
 from records import ActivityLog, ReasoningCache
 from trip_ledger import TripLedger
 from telemetry.store import error_category_for_status
@@ -433,9 +434,26 @@ def _replay(primed, lines):
         yield line
 
 
+def _remember_lesson(on_lesson, detail: str) -> None:
+    """把「这次靠剥哪个字段修好」记进形状教训；没有回调就静默跳过。
+
+    以前这里直接写 ``self.server.gateway...``——但 _upstream_stream 是模块级
+    上下文管理器，``self`` 根本不存在，NameError 被 except 吞掉，教训从来没
+    落过盘。改成显式回调。
+    """
+    if on_lesson is None:
+        return
+    try:
+        acts = lesson_actions_from_error(detail)
+        if acts:
+            on_lesson(acts)
+    except Exception:
+        pass
+
+
 @contextmanager
 def _upstream_stream(client, profile: dict, payload: dict, deadline: float, on_retry,
-                     on_note=None, prefetch=None):
+                     on_note=None, prefetch=None, on_lesson=None, protocol=None):
     """Retry rejected response headers or pre-response connection failures.
 
     Retries are allowed only before a response has been committed to the
@@ -459,6 +477,7 @@ def _upstream_stream(client, profile: dict, payload: dict, deadline: float, on_r
     delivered = False
     reasoning_repaired = False
     tools_repaired = False
+    params_repaired = False
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -500,18 +519,25 @@ def _upstream_stream(client, profile: dict, payload: dict, deadline: float, on_r
                         tools_repaired = True
                         status_attempt -= 1
                         # 记住教训：下次同供应商×模型 预洗，不再白打。
-                        acts = lesson_actions_from_error(detail)
-                        if acts:
-                            try:
-                                self_settings = getattr(getattr(self, "server", None), "gateway", None)
-                                if self_settings is not None:
-                                    self_settings.settings.record_shape_lesson(
-                                        profile.get("provider_name") or profile.get("provider") or "",
-                                        profile.get("model") or "", acts)
-                            except Exception:
-                                pass
+                        _remember_lesson(on_lesson, detail)
                         on_retry(status_code, 0, 0.0, None,
                                  "工具形状已按上游报错自适应降级 · 立即重试")
+                        continue
+                # 第 1b 层反应式兼容：上游 400/422 指向请求级参数（max_tokens /
+                # stream_options / response_format / developer 角色 …）时，定点剥掉
+                # 或换写法重试一次。规范优先，兼容靠这一层做，不在正常路径上预先阉割。
+                # 只对 chat 出站生效：responses 透传与 Anthropic 的 max_tokens
+                # 语义不同，套同一张参数表会改错字段。
+                if (protocol == "chat" and not params_repaired
+                        and status_code in (400, 422) and detail):
+                    adapted, pchanged = repair_request_from_error(payload, detail)
+                    if pchanged:
+                        payload = adapted
+                        params_repaired = True
+                        status_attempt -= 1
+                        _remember_lesson(on_lesson, detail)
+                        on_retry(status_code, 0, 0.0, None,
+                                 "请求参数已按上游报错自适应降级 · 立即重试")
                         continue
                 transient_400 = status_code == 400 and _transient_400_error(detail)
                 if not reasoning_repaired and status_code == 400:
@@ -1147,7 +1173,10 @@ class Handler(BaseHTTPRequestHandler):
                         % unrecognized, 502, "bad_upstream_stream")
                 raise ProtocolFailure("上游流提前结束。", 502, "truncated_stream")
         else:
-            builder = ResponseBuilder(body["model"], names, emit if client_streaming else lambda event: None, self.server.gateway.reasoning)
+            builder = ResponseBuilder(
+                body["model"], names,
+                emit if client_streaming else (lambda event: None),
+                self.server.gateway.reasoning, note=self.server.gateway.log)
             builder.start()
             ended = False
             for event in read_sse(_replay(primed, upstream_lines)):
@@ -1156,6 +1185,13 @@ class Handler(BaseHTTPRequestHandler):
                         ended = True
                         break
                     if isinstance(event, dict):
+                        # chat 流里上游常在末尾发 {"error": {...}}；只读 choices/usage
+                        # 会把它整个吞掉，最后退化成一个没有原因的 truncated_stream。
+                        if event.get("error"):
+                            raise ProtocolFailure(
+                                redact(_event_error_text(event) or "上游返回错误事件。",
+                                       self._current_key()),
+                                502, "upstream_stream_error")
                         reported = event.get("usage")
                         if isinstance(reported, dict):
                             for target, source in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
@@ -1184,6 +1220,10 @@ class Handler(BaseHTTPRequestHandler):
                         if anthropic_terminal(event):
                             ended = True
                             break
+            if not ended:
+                # 规范里最后一帧必须带 finish_reason；有的上游发完它就直接关流，
+                # 不发 [DONE]。这不是截断，不能按 truncated_stream 判死。
+                ended = builder.finish_reason is not None
             if not ended:
                 raise ProtocolFailure("上游流提前结束。", 502, "truncated_stream")
             final = builder.finish()
@@ -1343,6 +1383,10 @@ class Handler(BaseHTTPRequestHandler):
                         with _upstream_stream(
                             client, profile, payload, channel_deadline, _on_upstream_retry,
                             lambda message: self.server.gateway.log("warning", message),
+                            on_lesson=lambda acts: self.server.gateway.settings.record_shape_lesson(
+                                profile.get("provider_name") or profile.get("provider") or "",
+                                profile.get("model") or "", acts),
+                            protocol=protocol,
                         ) as (upstream, attempt, primed, upstream_lines):
                             final = self._consume_upstream(body, names, protocol, primed, upstream_lines)
                             usage = final.get("usage") if isinstance(final, dict) else {}

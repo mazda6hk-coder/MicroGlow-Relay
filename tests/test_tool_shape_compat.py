@@ -36,14 +36,22 @@ class ConvergeTests(unittest.TestCase):
         self.assertNotIn("format", out[0])
         self.assertEqual(out[0]["parameters"]["required"], ["input"])
 
-    def test_function_oneof_collapsed_to_object(self):
-        tools = [{"type": "function", "name": "automation_update", "parameters": {
-            "oneOf": [{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]},
-                      {"type": "null"}]}}]
+    def test_function_union_schema_passes_through(self):
+        """chat 规范：parameters 是调用方的 JSON Schema，正常路径不得改写。
+
+        互斥分支（oneOf/anyOf）一旦被合并成 object，模型就可能产出非法组合，
+        strict 校验也一并失效。上游不收这种写法时，由 400 反应式路径
+        （collapse_schema）定点降级，而不是在预洗阶段一刀切。
+        """
+        schema = {
+            "oneOf": [{"type": "object", "properties": {"a": {"type": "string"}},
+                       "required": ["a"]},
+                      {"type": "null"}]}
+        tools = [{"type": "function", "name": "automation_update",
+                  "parameters": schema}]
         out, changed = converge_tools(tools)
-        self.assertTrue(changed)
-        self.assertEqual(out[0]["parameters"]["type"], "object")
-        self.assertIn("a", out[0]["parameters"]["properties"])
+        self.assertFalse(changed)
+        self.assertEqual(out[0]["parameters"], schema)
 
     def test_function_missing_parameters_filled(self):
         out, changed = converge_tools([{"type": "function", "name": "x"}])

@@ -3,6 +3,73 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.6] - 2026-12-04
+
+The Chat Completions adapter now follows the specification on the normal path.
+Every compatibility concession was moved out of the request builder and into
+an explicit, error-driven fallback: nothing is rewritten unless the upstream
+rejects a field by name. This closes the remaining A/B/C items from the
+protocol audit started in 1.5.
+
+### Changed
+
+- **Tool `parameters` are sent verbatim.** `oneOf`/`anyOf` branches are no
+  longer merged into one object and `required` is no longer intersected; both
+  rewrites silently turned mutually exclusive schemas into "anything goes".
+  Schema collapsing survives only as the 400-driven `collapse_schema` path.
+- **`tools[].function.strict` is forwarded.** It was dropped from every
+  request before, disabling the caller's strict validation without a signal.
+- **`developer` stays `developer`.** The role is no longer downgraded to
+  `system`, which also relocated mid-conversation developer instructions.
+- **No fabricated reasoning.** The fixed string
+  "Continue with the recorded tool result." is gone; `reasoning_content` is
+  echoed only when the previous turn's real reasoning text is available.
+  Upstreams that insist on the field are repaired reactively.
+- **One assistant turn is one message.** Text and `tool_calls` are no longer
+  emitted as two consecutive assistant messages.
+- **`max_completion_tokens`** is used for OpenAI reasoning models and
+  `max_tokens` elsewhere (`max_tokens_field` overrides); a 400 swaps the field
+  once and records the lesson.
+- **Request-level fields are forwarded**: `temperature`, `top_p`,
+  `presence_penalty`, `frequency_penalty`, `seed`, `stop`, `user`,
+  `parallel_tool_calls`, `service_tier`, `metadata`, `store`, `logprobs`,
+  `top_logprobs`; `text.format` becomes `response_format`; `reasoning.effort`
+  becomes `reasoning_effort` for thinking models.
+- **`stream_options.include_usage`** is requested so streaming turns report
+  usage at all.
+
+### Fixed
+
+- **`finish_reason: "content_filter"`** maps to `incomplete` instead of
+  `completed`.
+- **Unknown or missing `finish_reason`** is no longer silently reported as
+  completed: it is logged, and a turn with no output at all is delivered as
+  `incomplete`.
+- **`refusal` content** is relayed as Responses refusal parts instead of
+  surfacing as an empty message.
+- **Empty turns** (`stop` with zero output) report `incomplete`.
+- **In-stream `{"error": ...}` events** surface the provider's own sentence
+  instead of degrading into a generic `truncated_stream`.
+- **Streams that end after the final `finish_reason` without sending
+  `[DONE]`** are no longer rejected as truncated.
+- **`n > 1`** relays choice `index == 0` only instead of concatenating
+  candidates.
+- **Non-streaming `choices[].message` responses** are parsed; upstream
+  `total_tokens` is honoured; `completion_tokens_details.reasoning_tokens`
+  reaches the client.
+- **Shape lessons were never persisted.** `_upstream_stream` referenced
+  `self.server.gateway` inside a module-level context manager, so every
+  `record_shape_lesson` call raised `NameError` and was swallowed. Lessons now
+  travel through an explicit `on_lesson` callback, and the new end-to-end test
+  asserts they land in `shape_lessons`.
+
+### Added
+
+- `tests/test_chat_protocol_spec_full.py` — 27 assertions covering the full
+  A/B/C audit list.
+- `tests/test_chat_request_repair.py` — end-to-end replay against a mock
+  upstream: 400 repair and replay, missing `[DONE]`, `content_filter`.
+
 ## [1.5] - 2026-12-04
 
 Chat Completions adapter brought into line with the protocol specification.

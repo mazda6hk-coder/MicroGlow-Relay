@@ -29,8 +29,15 @@ def compact_json(value: object) -> str:
 
 
 def read_sse(lines):
-    """Yield JSON values from an SSE stream, including multiline data fields."""
+    """Yield JSON values from an SSE stream, including multiline data fields.
+
+    另外兜住「上游忽略 stream:true、直接回一个 JSON 对象」这种不合规范的做法：
+    此时流里没有任何 ``data:`` 行，把整段正文当一个事件交出去，
+    比报 502 truncated_stream 更有用。
+    """
     data = []
+    raw_lines = []
+    saw_data = False
     for raw in lines:
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         if not line:
@@ -46,7 +53,10 @@ def read_sse(lines):
                         raise ProtocolFailure("上游返回了无效的流式数据。", 502, "bad_upstream_stream") from error
             continue
         if line.startswith("data:"):
+            saw_data = True
             data.append(line[5:].lstrip())
+        else:
+            raw_lines.append(line)
     if data:
         payload = "\n".join(data)
         if payload == "[DONE]":
@@ -56,6 +66,14 @@ def read_sse(lines):
                 yield json.loads(payload)
             except json.JSONDecodeError as error:
                 raise ProtocolFailure("上游流式响应意外中断。", 502, "bad_upstream_stream") from error
+        return
+    if not saw_data and raw_lines:
+        joined = "\n".join(raw_lines).strip()
+        if joined.startswith("{"):
+            try:
+                yield json.loads(joined)
+            except json.JSONDecodeError:
+                pass
 
 
 # namespace 展平分隔符：双下划线。三家参考实现（sub2api / cc-switch /
@@ -158,14 +176,16 @@ class ToolNames:
                 }
             else:
                 parameters = tool.get("parameters") or {"type": "object", "properties": {}}
-            self.schemas.append({
-                "type": "function",
-                "function": {
-                    "name": safe,
-                    "description": str(tool.get("description") or "")[:1024],
-                    "parameters": parameters,
-                },
-            })
+            function = {
+                "name": safe,
+                "description": str(tool.get("description") or "")[:1024],
+                "parameters": parameters,
+            }
+            # strict 是 chat 规范的合法字段。调用方开了严格模式就原样带给上游；
+            # 上游不支持时由 400 反应式路径（disable_strict）降级，不在这里提前丢。
+            if tool.get("strict") is True:
+                function["strict"] = True
+            self.schemas.append({"type": "function", "function": function})
 
     def encode(self, name: str) -> str:
         return self.outbound.get(name, name)
@@ -412,8 +432,11 @@ def _empty_object_schema() -> dict:
     return {"type": "object", "properties": {}, "additionalProperties": True}
 
 
-def _simplify_parameters(params) -> dict:
-    """把 function 参数 schema 收敛成上游可接受的根 object。"""
+def _collapse_parameters(params) -> dict:
+    """把 function 参数 schema 强行收敛成上游可接受的根 object。
+
+    仅供「上游 400 指名 schema 不兼容」之后的反应式降级使用，正常路径不走这里。
+    """
     if not isinstance(params, dict) or not params:
         return _empty_object_schema()
     for union in ("oneOf", "anyOf"):
@@ -437,6 +460,22 @@ def _simplify_parameters(params) -> dict:
         out["type"] = "object"
         out.setdefault("properties", {})
     return out
+
+
+def _normalise_parameters(params) -> dict:
+    """按规范原样下发 function 的 parameters。
+
+    Chat Completions 的 ``tools[].function.parameters`` 就是调用方给的 JSON Schema，
+    服务端不应改写。原先这里会把 ``oneOf``/``anyOf`` 合并成一个 object 并取
+    ``required`` 交集——互斥分支被揉成「什么都能传」，模型可能产出非法组合，
+    严格校验也一并失效。
+
+    上游若确实不收某种写法，交给 400 反应式路径（``collapse_schema`` 教训）定点降级，
+    而不是在正常路径上一刀切。
+    """
+    if not isinstance(params, dict) or not params:
+        return _empty_object_schema()
+    return params
 
 
 # ---------------------------------------------------------------------------
@@ -569,9 +608,9 @@ def converge_tools(tools):
             continue
         if kind == "function":
             params = tool.get("parameters")
-            simplified = _simplify_parameters(params)
-            if params != simplified:
-                tool = dict(tool, parameters=simplified)
+            normalised = _normalise_parameters(params)
+            if params != normalised:
+                tool = dict(tool, parameters=normalised)
                 changed = True
             out.append(tool)
             continue
@@ -614,7 +653,7 @@ def repair_tools_from_error(payload: dict, detail: str):
             changed = True
         if hit and ("oneOf" in text or "anyOf" in text or "allOf" in text or "schema" in text):
             if "parameters" in t:
-                t["parameters"] = _simplify_parameters(t.get("parameters"))
+                t["parameters"] = _collapse_parameters(t.get("parameters"))
                 changed = True
         if hit and ("custom" in text) and t.get("type") == "custom":
             t = {"type": "function", "name": t.get("name"),
@@ -637,11 +676,57 @@ def repair_tools_from_error(payload: dict, detail: str):
 # storage 负责；这里只做纯函数 apply_lessons / lesson_actions_from_error。
 # ---------------------------------------------------------------------------
 
-LESSON_ACTIONS = ("strip_format", "disable_strict", "collapse_schema", "custom_to_function")
+LESSON_ACTIONS = (
+    "strip_format", "disable_strict", "collapse_schema", "custom_to_function",
+    "strip_stream_options", "strip_response_format", "strip_parallel_tool_calls",
+    "strip_reasoning_effort", "strip_sampling", "developer_as_system",
+    "use_max_tokens", "use_max_completion_tokens", "add_reasoning_placeholder",
+)
+
+# 请求级参数 → 报错里出现的字段名。命中就记教训，下次同供应商×模型直接不带。
+_PARAM_LESSON_FIELDS = (
+    ("stream_options", "strip_stream_options"),
+    ("response_format", "strip_response_format"),
+    ("parallel_tool_calls", "strip_parallel_tool_calls"),
+    ("reasoning_effort", "strip_reasoning_effort"),
+)
+_SAMPLING_FIELDS = ("temperature", "top_p", "presence_penalty", "frequency_penalty")
+_UNSUPPORTED_HINTS = ("not supported", "unsupported", "unknown parameter",
+                      "unrecognized", "unknown field", "invalid parameter",
+                      "invalid value", "not a valid", "is not one of",
+                      "extra field", "not allowed", "does not support")
+
+
+def _unsupported(low: str) -> bool:
+    return any(hint in low for hint in _UNSUPPORTED_HINTS)
+
+
+def request_lesson_actions_from_error(detail: str) -> tuple:
+    """只挑「请求级参数」的降级动作（不动工具形状）。"""
+    low = (detail or "").lower()
+    if not low:
+        return ()
+    acts = []
+    if _unsupported(low):
+        for field, action in _PARAM_LESSON_FIELDS:
+            if field in low:
+                acts.append(action)
+        if any(field in low for field in _SAMPLING_FIELDS):
+            acts.append("strip_sampling")
+        if "developer" in low and ("role" in low or "message" in low):
+            acts.append("developer_as_system")
+        if "max_completion_tokens" in low:
+            acts.append("use_max_completion_tokens")
+        elif "max_tokens" in low:
+            acts.append("use_max_tokens")
+    # reasoning_content 缺字段的报错通常不带 unsupported 字样（「Missing ...」）。
+    if "reasoning_content" in low:
+        acts.append("add_reasoning_placeholder")
+    return tuple(a for a in acts if a in LESSON_ACTIONS)
 
 
 def lesson_actions_from_error(detail: str) -> tuple:
-    """从上游报错推断应记住的降级动作（与 repair_tools_from_error 同口径）。"""
+    """从上游报错推断应记住的全部降级动作（工具形状 + 请求参数）。"""
     text = detail or ""
     acts = []
     if "format" in text:
@@ -652,18 +737,101 @@ def lesson_actions_from_error(detail: str) -> tuple:
         acts.append("collapse_schema")
     if "custom" in text:
         acts.append("custom_to_function")
-    return tuple(a for a in acts if a in LESSON_ACTIONS)
+    acts.extend(request_lesson_actions_from_error(detail))
+    seen = []
+    for action in acts:
+        if action in LESSON_ACTIONS and action not in seen:
+            seen.append(action)
+    return tuple(seen)
+
+
+def _strip_fields(payload: dict, fields) -> tuple:
+    out = dict(payload)
+    changed = False
+    for field in fields:
+        if field in out:
+            out.pop(field, None)
+            changed = True
+    return out, changed
+
+
+def _map_message_roles(payload: dict, mapping: dict) -> tuple:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return payload, False
+    changed = False
+    out = []
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") in mapping:
+            message = dict(message, role=mapping[message["role"]])
+            changed = True
+        out.append(message)
+    if not changed:
+        return payload, False
+    result = dict(payload)
+    result["messages"] = out
+    return result, True
+
+
+def _add_reasoning_placeholders(payload: dict) -> tuple:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return payload, False
+    changed = False
+    out = []
+    for message in messages:
+        if (isinstance(message, dict) and message.get("role") == "assistant"
+                and message.get("tool_calls") and not message.get("reasoning_content")):
+            message = dict(message, reasoning_content=REASONING_PLACEHOLDER)
+            changed = True
+        out.append(message)
+    if not changed:
+        return payload, False
+    result = dict(payload)
+    result["messages"] = out
+    return result, True
 
 
 def apply_lessons(payload: dict, actions) -> tuple:
-    """按已记住的动作预洗工具形状。返回 (新 payload, 是否变化)。"""
+    """按已记住的动作预洗请求。返回 (新 payload, 是否变化)。"""
     if not isinstance(payload, dict) or not actions:
-        return payload, False
-    tools = payload.get("tools")
-    if not isinstance(tools, list) or not tools:
         return payload, False
     acts = set(actions)
     changed = False
+    result = payload
+    # ---- 请求级参数 ----------------------------------------------------
+    drop = []
+    if "strip_stream_options" in acts:
+        drop.append("stream_options")
+    if "strip_response_format" in acts:
+        drop.append("response_format")
+    if "strip_parallel_tool_calls" in acts:
+        drop.append("parallel_tool_calls")
+    if "strip_reasoning_effort" in acts:
+        drop.append("reasoning_effort")
+    if "strip_sampling" in acts:
+        drop.extend(_SAMPLING_FIELDS)
+    if drop:
+        result, did = _strip_fields(result, drop)
+        changed = changed or did
+    if "use_max_completion_tokens" in acts and "max_tokens" in result:
+        result = dict(result)
+        result["max_completion_tokens"] = result.pop("max_tokens")
+        changed = True
+    elif "use_max_tokens" in acts and "max_completion_tokens" in result:
+        result = dict(result)
+        result["max_tokens"] = result.pop("max_completion_tokens")
+        changed = True
+    if "developer_as_system" in acts:
+        result, did = _map_message_roles(result, {"developer": "system"})
+        changed = changed or did
+    if "add_reasoning_placeholder" in acts:
+        result, did = _add_reasoning_placeholders(result)
+        changed = changed or did
+    # ---- 工具形状 ------------------------------------------------------
+    tools = result.get("tools")
+    if not isinstance(tools, list) or not tools:
+        return (result, True) if changed else (payload, False)
     out = []
     for tool in tools:
         if not isinstance(tool, dict):
@@ -677,7 +845,7 @@ def apply_lessons(payload: dict, actions) -> tuple:
             t["strict"] = False
             changed = True
         if "collapse_schema" in acts and "parameters" in t:
-            simp = _simplify_parameters(t.get("parameters"))
+            simp = _collapse_parameters(t.get("parameters"))
             if simp != t.get("parameters"):
                 t["parameters"] = simp
                 changed = True
@@ -690,9 +858,17 @@ def apply_lessons(payload: dict, actions) -> tuple:
         out.append(t)
     if not changed:
         return payload, False
-    result = dict(payload)
+    result = dict(result)
     result["tools"] = out
     return result, True
+
+
+def repair_request_from_error(payload: dict, detail: str):
+    """第 1 层反应式：读上游 400/422 对「请求级参数」的提示，定点降级后重试。"""
+    actions = request_lesson_actions_from_error(detail)
+    if not actions:
+        return payload, False
+    return apply_lessons(payload, actions)
 
 
 AGENT_MESSAGE_TEXT_PARTS = ("input_text", "text")
@@ -782,7 +958,10 @@ def _chat_messages(body: dict, tools: ToolNames, profile: dict, reasoning_cache=
                 role = item.get("role")
                 if role not in {"user", "assistant", "system", "developer"}:
                     raise ProtocolFailure(f"不支持消息角色：{role}")
-                upstream_role = "system" if role == "developer" else role
+                # chat 规范里 developer 是独立角色（o1+ 用它替代 system）。
+                # 实测四个在用渠道都接受它；降级成 system 既丢语义，又会让
+                # 中途注入的开发者指令变成对话中间的 system 消息。
+                upstream_role = role
                 message = {"role": upstream_role, "content": _message_content(item.get("content", ""))}
                 if upstream_role == "assistant" and profile.get("thinking") and pending_reasoning:
                     message["reasoning_content"] = pending_reasoning
@@ -805,15 +984,26 @@ def _chat_messages(body: dict, tools: ToolNames, profile: dict, reasoning_cache=
                 control = item.get("cache_control")
                 if isinstance(control, dict) and control.get("type"):
                     call["cache_control"] = {"type": str(control["type"])}
-                if messages and messages[-1].get("role") == "assistant" and messages[-1].get("tool_calls"):
+                if messages and messages[-1].get("role") == "assistant":
+                    # 规范里一次 assistant 回合就是一条消息：正文与 tool_calls 同处
+                    # 一个对象。此前「先说话再调工具」被拆成两条连续 assistant 消息，
+                    # 语义上变成两个回合。这里把调用挂到刚写好的那条正文消息上。
                     target = messages[-1]
+                    target.setdefault("tool_calls", [])
                 else:
                     target = {"role": "assistant", "content": None, "tool_calls": []}
                     messages.append(target)
                 target["tool_calls"].append(call)
                 if profile.get("thinking") and "reasoning_content" not in target:
                     cached = reasoning_cache.get(call["id"]) if reasoning_cache and call["id"] else None
-                    target["reasoning_content"] = cached or pending_reasoning or "Continue with the recorded tool result."
+                    # reasoning_content 是供应商扩展，不在 chat 规范内：只在确实拿到
+                    # 上一轮推理文本时回放。没有就省略——以前这里会填一句固定的
+                    # "Continue with the recorded tool result."，等于把伪造的推理
+                    # 写进历史，既污染上下文又让审计看不出来。上游非要这个字段时，
+                    # 由 400 反应式路径（add_reasoning_placeholder）定点补一次。
+                    thought = cached or pending_reasoning
+                    if thought:
+                        target["reasoning_content"] = thought
                 pending_reasoning = ""
                 continue
             if kind in {"function_call_output", "custom_tool_call_output"}:
@@ -873,14 +1063,74 @@ def _tool_choice(choice, names: ToolNames):
     return "auto"
 
 
+# chat 规范里 max_tokens 已废弃，推理系模型只认 max_completion_tokens；老渠道反过来
+# 只认 max_tokens。显式配置优先，否则按「官方主机 + 模型名」判定；判错了由 400
+# 反应式路径（repair_request_from_error）换字段重放一次。
+CHAT_TOKEN_FIELDS = ("max_completion_tokens", "max_tokens")
+_OPENAI_HOSTS = frozenset({"api.openai.com", "chatgpt.com", "api.chatgpt.com"})
+_OPENAI_REASONING_MODELS = re.compile(r"^(o[1-9](?![0-9])|gpt-5|gpt-6|codex)")
+
+# Responses 与 Chat Completions 同名、语义一致的字段：调用方给了就原样下发。
+# 上游不认识时由反应式路径逐字段剥掉，不在这里预先阉割。
+_CHAT_PASSTHROUGH_FIELDS = (
+    "temperature", "top_p", "presence_penalty", "frequency_penalty",
+    "seed", "stop", "user", "parallel_tool_calls", "service_tier",
+    "metadata", "store", "logprobs", "top_logprobs",
+)
+
+
+def max_token_field(profile: dict) -> str:
+    """出站该用 max_tokens 还是 max_completion_tokens。"""
+    explicit = str(profile.get("max_tokens_field") or "").strip()
+    if explicit in CHAT_TOKEN_FIELDS:
+        return explicit
+    try:
+        host = (urlsplit(str(profile.get("base_url") or "")).hostname or "").lower()
+    except ValueError:
+        host = ""
+    model = str(profile.get("model") or "").strip().lower()
+    if host in _OPENAI_HOSTS and _OPENAI_REASONING_MODELS.match(model):
+        return "max_completion_tokens"
+    return "max_tokens"
+
+
+def response_format_from_body(body: dict):
+    """Responses 的 text.format（或直接的 response_format）→ chat response_format。"""
+    direct = body.get("response_format")
+    if isinstance(direct, dict) and direct.get("type"):
+        return direct
+    text = body.get("text")
+    fmt = text.get("format") if isinstance(text, dict) else None
+    if not isinstance(fmt, dict):
+        return None
+    kind = fmt.get("type")
+    if kind == "json_schema":
+        schema = fmt.get("schema")
+        json_schema = {
+            "name": str(fmt.get("name") or "output"),
+            "schema": schema if isinstance(schema, dict) else {},
+        }
+        if "strict" in fmt:
+            json_schema["strict"] = bool(fmt.get("strict"))
+        return {"type": "json_schema", "json_schema": json_schema}
+    if kind == "json_object":
+        return {"type": "json_object"}
+    return None
+
+
 def _chat_request(body: dict, profile: dict, reasoning_cache=None):
     names = ToolNames(body.get("tools"))
     payload = {
         "model": profile["model"],
         "messages": _chat_messages(body, names, profile, reasoning_cache),
         "stream": True,
-        "max_tokens": min(int(body.get("max_output_tokens") or profile["output_tokens"]), profile["output_tokens"]),
+        # 规范下流式默认不回 usage；不显式要，统计与上下文管理就没有数据源。
+        "stream_options": {"include_usage": True},
     }
+    # 规范字段是 max_completion_tokens；老渠道只认 max_tokens。
+    budget = min(int(body.get("max_output_tokens") or profile["output_tokens"]),
+                 profile["output_tokens"])
+    payload[max_token_field(profile)] = budget
     # chat 上游不认识 cache_control（未知字段可能 400），出站前统一剥掉。
     for message in payload["messages"]:
         content = message.get("content")
@@ -895,8 +1145,24 @@ def _chat_request(body: dict, profile: dict, reasoning_cache=None):
     if names.schemas:
         payload["tools"] = names.schemas
         payload["tool_choice"] = _tool_choice(body.get("tool_choice"), names)
-    if profile.get("thinking"):
-        payload["reasoning_effort"] = REASONING_VALUES[profile["reasoning_effort"]]
+    # 请求级采样/调度参数：规范允许，调用方给了就透传，由上游自行决定收不收。
+    for field in _CHAT_PASSTHROUGH_FIELDS:
+        if body.get(field) is not None:
+            payload[field] = body[field]
+    response_format = response_format_from_body(body)
+    if response_format:
+        payload["response_format"] = response_format
+    # 思考强度：只对「配置里开了思考」或官方推理系模型下发。普通模型收到
+    # reasoning_effort 会直接 400，没必要拿每一次首请求去撞。
+    effort = None
+    if profile.get("thinking") or max_token_field(profile) == "max_completion_tokens":
+        reasoning = body.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort"):
+            effort = str(reasoning["effort"])
+        elif profile.get("thinking"):
+            effort = REASONING_VALUES[profile["reasoning_effort"]]
+    if effort:
+        payload["reasoning_effort"] = effort
     return "", payload, names
 
 
@@ -1468,17 +1734,28 @@ def prepare_request(body: dict, profile: dict, reasoning_cache=None):
     return "", payload, None, protocol
 
 
+# chat 规范认可的「正常收尾」终止原因。
+CHAT_DONE_FINISH = frozenset({"stop", "tool_calls", "function_call", "tool_use",
+                              "end_turn", "stop_sequence", "eos", "refusal"})
+
+
 class ResponseBuilder:
     """Build Responses events and a final response from Chat/Anthropic deltas."""
 
-    def __init__(self, model: str, names: ToolNames | None, emit, reasoning_cache=None):
+    def __init__(self, model: str, names: ToolNames | None, emit,
+                 reasoning_cache=None, note=None):
         self.model = model
         self.names = names or ToolNames([])
         self.emit_callback = emit
         self.reasoning_cache = reasoning_cache
+        # 规范外的上游形态（缺 finish_reason、未知终止原因）不静默吞掉：
+        # 走这条回调记一条 warning，排查时有据可查。
+        self.note_callback = note
         self.response_id = "resp_" + uuid.uuid4().hex
         self.text = ""
         self.reasoning = ""
+        self.refusal = ""
+        self.reasoning_tokens = 0
         self.calls = {}
         self.usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         self.finish_reason = None
@@ -1486,6 +1763,13 @@ class ResponseBuilder:
         self.sequence = 0
         self.message_id = "msg_" + uuid.uuid4().hex
         self.message_open = False
+
+    def note(self, message: str):
+        if self.note_callback:
+            try:
+                self.note_callback("warning", message)
+            except Exception:
+                pass
 
     def emit(self, kind: str, **data):
         event = {"type": kind, "sequence_number": self.sequence, **data}
@@ -1522,6 +1806,30 @@ class ResponseBuilder:
         self.text += text
         self.emit("response.output_text.delta", item_id=self.message_id, output_index=self.output.index(next(x for x in self.output if x["id"] == self.message_id)), content_index=0, delta=text, logprobs=[])
 
+    def add_refusal(self, text: str):
+        """chat 的 refusal 字段 → Responses 的 refusal 内容分片。
+
+        规范：assistant 的 content 可以为 null，拒答放在 ``refusal`` 里。
+        原先只读 ``content``，模型拒答时客户端看到的是一片空白。
+        """
+        if not text:
+            return
+        self.refusal += text
+        if not self.message_open:
+            self.message_open = True
+            item = {"id": self.message_id, "type": "message", "status": "in_progress",
+                    "role": "assistant", "content": []}
+            self.output.append(item)
+            index = len(self.output) - 1
+            self.emit("response.output_item.added", output_index=index, item=item)
+            part = {"type": "refusal", "refusal": ""}
+            item["content"].append(part)
+            self.emit("response.content_part.added", item_id=self.message_id,
+                      output_index=index, content_index=0, part=part)
+        index = next(i for i, item in enumerate(self.output) if item["id"] == self.message_id)
+        self.emit("response.refusal.delta", item_id=self.message_id, output_index=index,
+                  content_index=0, delta=text)
+
     def add_call_delta(self, index: int, call_id=None, name=None, arguments=None):
         call = self.calls.setdefault(index, {"id": call_id or "call_" + uuid.uuid4().hex, "name": name or "", "arguments": ""})
         if call_id:
@@ -1536,14 +1844,42 @@ class ResponseBuilder:
         if isinstance(usage, dict):
             incoming = usage.get("prompt_tokens", usage.get("input_tokens", 0))
             outgoing = usage.get("completion_tokens", usage.get("output_tokens", 0))
-            self.usage = {"input_tokens": int(incoming or 0), "output_tokens": int(outgoing or 0), "total_tokens": int(incoming or 0) + int(outgoing or 0)}
+            total = usage.get("total_tokens")
+            self.usage = {
+                "input_tokens": int(incoming or 0),
+                "output_tokens": int(outgoing or 0),
+                # 规范里 total_tokens 由上游给出，优先级高于自己相加。
+                "total_tokens": int(total) if total is not None
+                else int(incoming or 0) + int(outgoing or 0),
+            }
             # OpenAI 的缓存命中明细折成 Anthropic 口径，Claude 客户端才能对账。
             details = usage.get("prompt_tokens_details")
             if isinstance(details, dict) and details.get("cached_tokens") is not None:
                 self.usage["cache_read_input_tokens"] = int(details["cached_tokens"])
+            # 推理 token 明细要回传给客户端，否则客户端对不上账。
+            completion = usage.get("completion_tokens_details")
+            if isinstance(completion, dict) and completion.get("reasoning_tokens") is not None:
+                self.reasoning_tokens = int(completion["reasoning_tokens"] or 0)
+                self.usage["output_tokens_details"] = {"reasoning_tokens": self.reasoning_tokens}
+        # chat 允许 n>1 返回多条候选；Responses 没有多候选的概念，只取 index=0。
+        # 不能把几个候选拼成一段，也不能按「数组第一个」碰运气。
         choices = event.get("choices") or []
+        chosen = None
         for choice in choices:
+            if isinstance(choice, dict) and int(choice.get("index") or 0) == 0:
+                chosen = choice
+                break
+        if chosen is None and choices:
+            chosen = choices[0]
+        for choice in ([chosen] if chosen is not None else []):
             delta = choice.get("delta") or {}
+            # 非流式形态：上游可能回 choices[].message 而不是 delta。
+            message = choice.get("message")
+            if isinstance(message, dict):
+                delta = {**message, **(delta or {})}
+            refusal = delta.get("refusal")
+            if isinstance(refusal, str) and refusal:
+                self.add_refusal(refusal)
             self.add_text(str(delta.get("content") or ""))
             thought = delta.get("reasoning_content") or delta.get("reasoning")
             if thought:
@@ -1591,10 +1927,16 @@ class ResponseBuilder:
         if self.message_open:
             index = next(i for i, item in enumerate(self.output) if item["id"] == self.message_id)
             item = self.output[index]
+            part = item["content"][0]
+            if part.get("type") == "refusal":
+                part["refusal"] = self.refusal
+                self.emit("response.refusal.done", item_id=self.message_id, output_index=index,
+                          content_index=0, refusal=self.refusal)
+            else:
+                part["text"] = self.text
+                self.emit("response.output_text.done", item_id=self.message_id, output_index=index, content_index=0, text=self.text, logprobs=[])
             item["status"] = "completed"
-            item["content"][0]["text"] = self.text
-            self.emit("response.output_text.done", item_id=self.message_id, output_index=index, content_index=0, text=self.text, logprobs=[])
-            self.emit("response.content_part.done", item_id=self.message_id, output_index=index, content_index=0, part=item["content"][0])
+            self.emit("response.content_part.done", item_id=self.message_id, output_index=index, content_index=0, part=part)
             self.emit("response.output_item.done", output_index=index, item=item)
         for _, call in sorted(self.calls.items()):
             tool_name, tool_ns, custom = self.names.decode_call(call["name"])
@@ -1624,13 +1966,37 @@ class ResponseBuilder:
             self.emit("response.output_item.done", output_index=index, item=item)
             if self.reasoning and self.reasoning_cache:
                 self.reasoning_cache.put(call["id"], self.reasoning)
-        # 规范：chat 的 finish_reason=length 表示「被 max_tokens 截断」，
-        # Responses 侧对应的终态是 status=incomplete + incomplete_details。
-        # 谎报成 completed 会让客户端把半截残句当成完整答复——实测 max_tokens=24
-        # 时吐出英文思考碎片并直接当正文交付，既不重试也不报警。
-        if self.finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+        if self.reasoning_tokens:
+            self.usage["output_tokens_details"] = {"reasoning_tokens": self.reasoning_tokens}
+        # chat 的 finish_reason 规范值是 stop / length / tool_calls /
+        # content_filter / function_call。其中：
+        #   length         → 被 max_tokens 截断，不能算说完；
+        #   content_filter → 内容被过滤，正文可能为空；
+        #   stop 但零产出 → 上游空回合，同样不能算说完；
+        # 其余未知/缺失值说明上游不合规：内容照常交付，但必须留一条日志。
+        produced = bool(self.text or self.refusal or self.calls)
+        reason = None
+        if self.finish_reason in {"length", "max_tokens", "max_output_tokens", "model_length"}:
+            reason = "max_output_tokens"
+        elif self.finish_reason == "content_filter":
+            reason = "content_filter"
+        elif not produced:
+            # 空回合：上游说 stop，却一个 token 的产出都没有。这不是「说完了」，
+            # 不能报 completed 让客户端干等。
+            reason = "empty_response"
+        elif self.finish_reason not in CHAT_DONE_FINISH:
+            # 规范只有 stop / length / tool_calls / content_filter / function_call。
+            # 缺失或未知终止原因说明上游不合规：内容照常交付，但必须留痕。
+            self.note("上游返回规范外的 finish_reason=%r，已按 completed 交付"
+                      % (self.finish_reason,))
+        if reason:
             response = self.response("incomplete")
-            response["incomplete_details"] = {"reason": "max_output_tokens"}
+            # incomplete_details.reason 在 Responses 规范里只有两个合法取值。
+            # 内部原因（empty_response 等）留日志，不塞进客户端会解析失败的枚举。
+            if reason in {"max_output_tokens", "content_filter"}:
+                response["incomplete_details"] = {"reason": reason}
+            else:
+                self.note("本轮按 incomplete 交付：%s" % reason)
             self.emit("response.incomplete", response=response)
         else:
             response = self.response("completed")

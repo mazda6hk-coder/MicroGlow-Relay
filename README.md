@@ -50,12 +50,12 @@ resets.
 ## Install
 
 Download the installer from the
-[Releases page](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v1.6).
+[Releases page](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v1.6),
+or install it with the Windows Package Manager:
 
-A winget manifest has been submitted and is under review
-([PR #484598](https://github.com/microsoft/winget-pkgs/pull/484598)). Until it
-is merged, `winget install MicroGlow.MicroGlowRelay` does not resolve — use the
-installer above.
+```powershell
+winget install MicroGlow.MicroGlowRelay
+```
 
 The installer is not code-signed, so Windows may show a SmartScreen prompt.
 Verify the download against

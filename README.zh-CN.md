@@ -44,11 +44,11 @@ Responses）与 Claude Code（Anthropic Messages）通过同一个本地入口�
 ## 安装
 
 从 [Releases 页面](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v1.6)
-下载安装包。
+下载安装包，或用 Windows 包管理器安装：
 
-已提交 winget 清单，正在审核中
-（[PR #484598](https://github.com/microsoft/winget-pkgs/pull/484598)）。
-合并之前 `winget install MicroGlow.MicroGlowRelay` 找不到包，请先用上面的安装包。
+```powershell
+winget install MicroGlow.MicroGlowRelay
+```
 
 安装包未做代码签名，Windows 可能显示 SmartScreen 提示。请用
 [SHA256SUMS.txt](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/download/v1.6/SHA256SUMS.txt)

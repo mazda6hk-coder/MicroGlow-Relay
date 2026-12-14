@@ -24,6 +24,32 @@ COOLDOWN_SECONDS = 60.0
 MAX_WEIGHT = 100
 
 
+def same_model_group(profile: dict, profiles) -> dict:
+    """把同名模型的独立配置接成可整轮重放的渠道组。
+
+    每个 profile 内部的 channels 语义保持不变；这里只补跨供应商这一层。
+    Relay 会在切换后用新 profile 重新 prepare_request，因此允许 chat /
+    responses 同名配置互为备用，不要求上游协议或密钥相同。
+    官方原生直通是另一条身份路径，不参与第三方同名组。
+    """
+    if not isinstance(profile, dict) or profile.get("_native_passthrough"):
+        return profile
+    model = profile.get("model")
+    if not isinstance(model, str) or not model:
+        return profile
+    members = [profile]
+    for candidate in profiles or ():
+        if (isinstance(candidate, dict) and candidate.get("id") != profile.get("id")
+                and candidate.get("model") == model
+                and not candidate.get("_native_passthrough")):
+            members.append(candidate)
+    if len(members) == 1:
+        return profile
+    grouped = dict(profile)
+    grouped["_group_members"] = members
+    return grouped
+
+
 class ChannelRouter:
     """一个 profile 的渠道选择器；实例挂在 Gateway 上，随网关同生命周期。
 
@@ -34,6 +60,8 @@ class ChannelRouter:
     def __init__(self):
         self._lock = threading.Lock()
         self._cooldown_until: dict[int, float] = {}  # channel index -> monotonic deadline
+        # 仅探活成功才设置的显式首选，按模型隔离；故障冷却时自动让位。
+        self._preferred: dict[str, tuple[str, int]] = {}
 
     # ------------------------------------------------------------- selection
     @staticmethod
@@ -76,6 +104,11 @@ class ChannelRouter:
                     continue
                 deadline = self._cooldown_until.get((owner["id"], owner_index), self._cooldown_until.get(index, 0.0)) if owner.get("id") else self._cooldown_until.get(index, 0.0)
                 if deadline <= now:
+                    preferred = self._preferred.get(str(profile.get("model") or ""))
+                    if channel.get("enabled", True) and preferred == (owner.get("id", ""), owner_index):
+                        return (dict(owner, base_url=channel.get("base_url") or owner.get("base_url", ""),
+                                     api_key=channel.get("api_key", "")),
+                                channel.get("_owner_index", index))
                     eligible.append((index, channel, max(1, min(MAX_WEIGHT, int(channel.get("weight") or 1)))))
                 else:
                     cooling.append((deadline, index, channel))
@@ -97,6 +130,13 @@ class ChannelRouter:
         with self._lock:
             self._cooldown_until[(profile_id, index) if profile_id else index] = time.monotonic() + COOLDOWN_SECONDS
         return COOLDOWN_SECONDS
+
+    def prefer(self, profile: dict, index: int) -> None:
+        """探活成功后把原渠道置为首选，而不是仅加入随机候选。"""
+        model = str(profile.get("model") or "")
+        if model:
+            with self._lock:
+                self._preferred[model] = (profile.get("id", ""), index)
 
     def mark_success(self, index: int, profile_id: str = "") -> None:
         """渠道成功：清除冷却（若在）。"""

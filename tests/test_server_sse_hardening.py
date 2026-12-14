@@ -156,15 +156,16 @@ class PrefetchCommitTimingTests(GatewayTestCase):
 class PartialStreamTests(GatewayTestCase):
     style = "one-event"
 
-    def test_event_after_the_first_event_is_never_replayed(self):
-        """上游已经吐出内容后断流，属于语义边界：保持原样，不重放。"""
+    def test_control_event_does_not_commit_a_payload_free_stream(self):
+        """只有 created 就断线：客户端拿不到半截 200，允许同名线路整轮重算。"""
         with httpx.Client(timeout=30, trust_env=False) as client:
             with client.stream("POST", self.base, json=self.body, headers=self.headers()) as response:
-                self.assertEqual(response.status_code, 200)
+                self.assertGreaterEqual(response.status_code, 400)
                 kinds = [json.loads(line[5:].lstrip()).get("type")
                          for line in response.iter_lines()
                          if line.startswith("data:")]
-        self.assertIn("response.failed", kinds)
+        self.assertNotIn("response.created", kinds)
+        self.assertNotIn("response.failed", kinds)
 
 
 class StopDrainsInflightTests(GatewayTestCase):

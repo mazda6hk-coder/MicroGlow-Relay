@@ -3,6 +3,34 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.7] - 2026-12-15
+
+### Added
+
+- **Named-model failover across suppliers.** Profiles with the exact same
+  upstream model name now form one failover group for direct slugs and friendly
+  aliases too, rather than only for the legacy router model. Different upstream
+  protocols are supported because the request is rebuilt for each profile.
+- **Whole-turn replay before delivery.** Control-only SSE events such as
+  `response.created` are buffered locally. A connection loss before any text or
+  tool payload reaches the client causes the whole original context to be
+  recomputed on a healthy peer. Once content has been delivered, Relay never
+  splices another model's answer into that stream.
+- **Visible recovery log and post-delivery health checks.** The Relay log shows
+  the failed channel, the switch, the successful replay and the subsequent
+  probe. A successful primary probe clears cooldown for later requests; a
+  failed probe leaves the backup in service. Probes never rewrite a delivered
+  answer or inject errors into the agent's event stream.
+- `tests/test_failover_replay.py` covers full-context replay, cross-protocol
+  recovery, successful and failed primary probes, restoring the original
+  channel as preferred, and the no-mixed-stream boundary.
+
+### Changed
+
+- `ResourcePoolNoMatchingBinding` is eligible for same-model failover.
+- The Models heading and its summary now align with the list's inner text
+  gutter (48 design px), rather than hugging the outer page edge.
+
 ## [1.6] - 2026-12-04
 
 The Chat Completions adapter now follows the specification on the normal path.

@@ -303,8 +303,10 @@ class ModelsPage(existing.ModelsPage):
 
     def __init__(self, shell):
         init_page(self, shell)
-        page_title(self, "模型管理", 34)
-        self.summary = label(self, "", (30, 62, 500, 24), 13, muted=True)
+        heading = page_title(self, "模型管理", 34)
+        # 与列表内文统一留 18px 内边距，标题不再紧贴卡片左边。
+        heading.move(48, 20)
+        self.summary = label(self, "", (48, 62, 500, 24), 13, muted=True)
         self.search = QLineEdit(self); self.search.setGeometry(888, 48, 300, 36)
         self.search.setPlaceholderText(tr("搜索模型或供应商"))
         self.search.textChanged.connect(self.rebuild)

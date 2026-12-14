@@ -27,7 +27,7 @@ from trip_ledger import TripLedger
 from telemetry.store import error_category_for_status
 from storage import (APP_NAME, ENDPOINT_SUFFIXES, ROUTER_MODEL, VERSION,
                     is_retired_router_model, redact)
-from channels import ChannelRouter
+from channels import ChannelRouter, same_model_group
 from model_names import resolve_friendly
 from native_models import is_native_slug, native_profile, resolve_native_target
 from telemetry import (
@@ -1049,7 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
         if model == ROUTER_MODEL:
             override = self.server.gateway.selected_override
             if override is not None:
-                return dict(override)
+                return self._group_profile(dict(override))
             try:
                 selected = self.server.gateway.settings.selected(include_key=True)
                 peers = [p for p in self.server.gateway.settings.profiles()
@@ -1063,7 +1063,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ProtocolFailure("尚未选择模型，请在 Relay 中选择一个模型。",
                                       404, "model_not_selected") from None
         try:
-            return self.server.gateway.settings.profile(model, include_key=True)
+            return self._group_profile(
+                self.server.gateway.settings.profile(model, include_key=True))
         except ValueError:
             pass
         # 友好名别名：Codex 目录与 Claude /model 共用（model_names.py）。
@@ -1071,8 +1072,8 @@ class Handler(BaseHTTPRequestHandler):
         friendly = resolve_friendly(self.server.gateway.settings.profiles(), model)
         if friendly is not None:
             try:
-                return self.server.gateway.settings.profile(
-                    str(friendly["id"]), include_key=True)
+                return self._group_profile(self.server.gateway.settings.profile(
+                    str(friendly["id"]), include_key=True))
             except ValueError:
                 pass      # 刚解析到就被删了，按未配置继续往下走
         # 宽松 B′：原生 slug 透传。顺序是「profile ID → 原生 slug → 404」——
@@ -1090,7 +1091,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 出口模型名按请求覆盖：三路协议都从 profile["model"] 取名
                 # （adapters.py:238 / 295 / 665），所以不用改 adapters。
                 profile["model"] = model
-                return profile
+                return self._group_profile(profile)
             # 没有同名配置时走官方直通：认证用本机 Codex 登录态，
             # 请求头跟着客户端走（会话/线程/功能开关都在里面）。
             direct = native_profile(model)
@@ -1114,6 +1115,49 @@ class Handler(BaseHTTPRequestHandler):
             "模型不存在：%s。请在 Relay 中重新选择模型。" % str(model)[:120],
             404, "model_not_found") from None
 
+    # 控制事件尚未交付正文，可以整轮换线；一旦交给客户端就必须忠于本渠道。
+    @staticmethod
+    def _event_has_payload(event, protocol: str) -> bool:
+        if protocol == "responses":
+            if not isinstance(event, dict):
+                return False
+            kind = event.get("type") or ""
+            if kind in {"response.output_text.delta", "response.refusal.delta",
+                        "response.reasoning_text.delta", "response.function_call_arguments.delta",
+                        "response.custom_tool_call_input.delta"}:
+                delta = event.get("delta")
+                return bool(delta if isinstance(delta, str) else (delta or {}).get("text")
+                            or (delta or {}).get("arguments") or (delta or {}).get("input"))
+            if kind == "response.output_item.added":
+                return bool(str((event.get("item") or {}).get("type") or "").endswith("_call"))
+            return False
+        if protocol == "chat" and isinstance(event, dict):
+            for choice in event.get("choices") or ():
+                if not isinstance(choice, dict):
+                    continue
+                delta = choice.get("delta")
+                if isinstance(delta, dict) and (delta.get("content") or delta.get("tool_calls")):
+                    return True
+                if choice.get("message"):
+                    return True
+            return False
+        if protocol == "anthropic" and isinstance(event, dict):
+            kind = event.get("type")
+            if kind == "content_block_start":
+                return (event.get("content_block") or {}).get("type") == "tool_use"
+            if kind == "content_block_delta":
+                delta = event.get("delta") or {}
+                return bool(delta.get("text") or delta.get("partial_json") or delta.get("thinking"))
+        return False
+
+    def _group_profile(self, profile):
+        if isinstance(profile, dict) and profile.get("_probe_single"):
+            return profile
+        try:
+            return same_model_group(profile, self.server.gateway.settings.profiles())
+        except Exception:
+            return profile
+
     def _consume_upstream(self, body: dict, names, protocol: str,
                           primed: list, upstream_lines) -> dict:
         """消费上游流直到终态，返回 final response（供主路径与渠道重试共用）。"""
@@ -1121,12 +1165,28 @@ class Handler(BaseHTTPRequestHandler):
         # responses 分支把「提交客户端响应头」推迟到第一个可识别的事件：
         # 上游用保活块或错误块开场时，客户端应该拿到一个可重试的干净错误，
         # 而不是一个已经写了一半的 200 流。
-        if client_streaming and protocol != "responses":
-            self._start_sse()
         if self.client_protocol == "anthropic":
             emit = AnthropicClientWriter(body["model"], self._emit).feed
         else:
             emit = self._emit
+        held_events = []
+        def forward(event):
+            if not client_streaming:
+                return
+            if not self.streaming_started:
+                # 无论上游是 chat 还是 Anthropic，内部 builder 发给客户端的
+                # 已经是目标协议事件；按出站形态判断，不能拿原始 chat delta 套。
+                meaningful = self._event_has_payload(event, self.client_protocol)
+                terminal = (isinstance(event, dict) and event.get("type") in {
+                    "response.completed", "response.incomplete", "response.failed"})
+                if not (meaningful or terminal):
+                    held_events.append(event)
+                    return
+                self._start_sse()
+                for held in held_events:
+                    emit(held)
+                held_events.clear()
+            emit(event)
         final = None
         if protocol == "responses":
             terminal = False
@@ -1156,14 +1216,12 @@ class Handler(BaseHTTPRequestHandler):
                         redact(_event_error_text(event) or "上游返回错误事件。",
                                self._current_key()),
                         502, "upstream_stream_error")
-                if client_streaming:
-                    if not self.streaming_started:
-                        self._start_sse()
-                    emit(event)
+                forward(event)
                 if event["type"] in {"response.completed", "response.incomplete", "response.failed"}:
                     final = event.get("response")
                     if isinstance(final, dict):
                         self._log_usage.update(final.get("usage") or {})
+                    # 合法终态可以由 forward 交付；断流则到不了这里。
                     terminal = True
                     break
             if not terminal or not isinstance(final, dict):
@@ -1175,7 +1233,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             builder = ResponseBuilder(
                 body["model"], names,
-                emit if client_streaming else (lambda event: None),
+                forward,
                 self.server.gateway.reasoning, note=self.server.gateway.log)
             builder.start()
             ended = False
@@ -1369,6 +1427,7 @@ class Handler(BaseHTTPRequestHandler):
                         + f" · 发送客户端响应前重试 {attempt} 次 · 等待 {delay:g}s"))
 
             attempted_channels = set()
+            failed_for_recovery = []
             request_deadline = began + UPSTREAM_TOTAL_BUDGET_SECONDS
             while True:
                 if channel_index >= 0:
@@ -1396,6 +1455,9 @@ class Handler(BaseHTTPRequestHandler):
                                 else:
                                     self._write_json(200, final)
                     status = 200
+                    if first_failure_box[0] == "switched_channel":
+                        self.server.gateway.log("success", f"备用线路已接通 · {profile.get('provider_name') or profile.get('provider') or '备用渠道'} · 本轮完整重算成功")
+                        self.server.gateway.recover_channels(failed_for_recovery)
                     if channel_index >= 0:
                         router.mark_success(channel_index, profile.get("id", ""))
                     break
@@ -1404,7 +1466,9 @@ class Handler(BaseHTTPRequestHandler):
                     recoverable = (
                         upstream_status == 429
                         or (upstream_status is not None and upstream_status >= 500)
-                        or isinstance(error, httpx.TransportError))
+                        or isinstance(error, httpx.TransportError)
+                        or (upstream_status in (400, 422)
+                            and "ResourcePoolNoMatchingBinding" in str(error)))
                     if not recoverable or self.server.gateway._stopping:
                         raise
                     if channel_index >= 0:
@@ -1419,11 +1483,17 @@ class Handler(BaseHTTPRequestHandler):
                     if not first_failure_box[0]:
                         first_failure_box[0] = ("rate_limit" if upstream_status == 429 else
                             "timeout" if isinstance(error, httpx.TimeoutException) or upstream_status == 504 else "unavailable")
-                    self.server.gateway.log("warning", f"渠道故障已冷却 {cooldown:g}s · 自动切换备用渠道重试")
+                    failed_for_recovery.append((dict(profile), channel_index))
+                    old_provider = (profile.get("provider_name") or profile.get("provider") or f"渠道 {channel_index + 1}")
+                    reason = f"HTTP {upstream_status}" if upstream_status is not None else type(error).__name__
+                    self.server.gateway.log("warning", f"{old_provider} 故障（{reason}）· 冷却 {cooldown:g}s")
                     profile, channel_index = next_profile, next_index
+                    new_provider = (profile.get("provider_name") or profile.get("provider") or f"渠道 {channel_index + 1}")
+                    first_failure_box[0] = "switched_channel"
+                    self.server.gateway.log("warning", f"已切备用线路 · {old_provider} → {new_provider} · 本轮上下文完整重算")
                     self._channel_profile = profile
                     log_usage.clear()
-                    # 固定本轮最初解析的同模型渠道组，不随默认模型切换而改投其他模型。
+                    # 旧流所有事件作废；用备用 profile 将整轮原始上下文重新适配、重算。
                     suffix, payload, names, protocol = prepare_request(body, profile, self.server.gateway.reasoning)
         except ProtocolFailure as error:
             status = error.status
@@ -1651,6 +1721,26 @@ class Gateway:
 
     def subscribe(self, callback):
         self._subscribers.append(callback)
+
+    def recover_channels(self, candidates):
+        """备用交付后探活；探活成功才解除原渠道冷却，仅影响下一请求。"""
+        if self._stopping or not candidates:
+            return
+        def work():
+            for source, index in candidates:
+                if self._stopping:
+                    return
+                provider = source.get("provider_name") or source.get("provider") or f"渠道 {index + 1}"
+                test_profile = dict(source, channels=[], _group_members=[], _probe_single=True)
+                try:
+                    probe_profile(self.settings, test_profile)
+                except Exception as error:
+                    self.log("warning", f"原渠道探活未通过（{type(error).__name__}）· {provider} · 继续使用备用线路")
+                    continue
+                self.channel_router.mark_success(index, source.get("id", ""))
+                self.channel_router.prefer(source, index)
+                self.log("success", f"原渠道探活成功 · {provider} · 已切回原渠道（下次请求生效）")
+        threading.Thread(target=work, daemon=True, name="microglow-relay-recovery-probe").start()
 
     def log(self, level: str, message: str, *, request_result: dict | None = None):
         event = {"time": time.strftime("%H:%M:%S"), "level": level, "message": redact(message)}

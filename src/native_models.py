@@ -51,7 +51,7 @@ NATIVE_PROFILE_PREFIX = "__native__:"
 # ---------------------------------------------------------------------------
 # 原生目录快照
 # ---------------------------------------------------------------------------
-# 来源：`codex debug models --bundled`（codex 0.163 / 桌面端 26.1117，2026-11-22 核对）。
+# 来源：`codex debug models --bundled`（桌面端 26.1212，2026-12-17 核对）。
 # 这里只收 visibility="list" 的 11 条——进了选择器的才需要导出。
 # 已退役的 2 条（gpt-5.4 / gpt-5.4-mini，retirement_at 2026-08-31，
 # 分别迁移到 gpt-5.6-terra / gpt-5.6-luna）与 3 条 visibility="hide"
@@ -61,10 +61,18 @@ NATIVE_PROFILE_PREFIX = "__native__:"
 #    升级 codex 后需要重新核对 `codex debug models` 的输出。
 NATIVE_MODELS: tuple[dict, ...] = (
     {
+        "slug": "gpt-6.3-astra",
+        "display_name": "GPT-6.3-Astra",
+        "description": "Codex 原生模型 · 经 MicroGlow Relay 透传（推理链降级为文本续接）",
+        "context_window": 272_000,
+        "images": True,
+        "default_effort": "low",
+    },
+    {
         "slug": "gpt-6.2-sol",
         "display_name": "GPT-6.2-Sol",
         "description": "Codex 原生模型 · 经 MicroGlow Relay 透传（推理链降级为文本续接）",
-        "context_window": 272_000,
+        "context_window": 500_000,
         "images": True,
         "default_effort": "low",
     },
@@ -88,7 +96,7 @@ NATIVE_MODELS: tuple[dict, ...] = (
         "slug": "gpt-6.1-sol",
         "display_name": "GPT-6.1-Sol",
         "description": "Codex 原生模型 · 经 MicroGlow Relay 透传（推理链降级为文本续接）",
-        "context_window": 272_000,
+        "context_window": 500_000,
         "images": True,
         "default_effort": "low",
     },
@@ -96,7 +104,7 @@ NATIVE_MODELS: tuple[dict, ...] = (
         "slug": "gpt-6.1-terra",
         "display_name": "GPT-6.1 Terra",
         "description": "Codex 原生模型 · 经 MicroGlow Relay 透传（推理链降级为文本续接）",
-        "context_window": 272_000,
+        "context_window": 500_000,
         "images": True,
         "default_effort": "low",
     },
@@ -283,9 +291,9 @@ def is_native_passthrough(profile) -> bool:
 # 写在目录条目里。手写一份短条目替换掉 Codex 的完整条目，模型还是那个模型，
 # 但指令层已经换了人——那不是直通，是降级。
 #
-# 数据来源：``codex debug models --bundled``（26.1117 / codex 0.171.0-alpha.13，
-# 2026-11-23 抓取）。base_instructions 与 model_messages.instructions_template
-# 内容相同，存一份、导出时补齐，省掉 230KB 重复文本。
+# 数据来源：``codex debug models --bundled``（桌面端 26.1212，
+# 2026-12-17 抓取，含 gpt-6.3-astra）。base_instructions 与
+# model_messages.instructions_template 内容相同，存一份、导出时补齐。
 # Codex 大版本升级后重新抓取：``tools/capture_native_catalog.py``。
 
 _CATALOG: dict[str, dict] | None = None

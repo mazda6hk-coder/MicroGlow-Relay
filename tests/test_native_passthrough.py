@@ -117,7 +117,7 @@ class NativeModelSnapshotTests(unittest.TestCase):
 
     def test_slugs_are_the_listable_models(self):
         self.assertEqual(native_slugs(), (
-            "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra",
+            "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra",
             "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol",
             "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra",
             "gpt-5.6-luna", "gpt-5.5",
@@ -317,7 +317,7 @@ class CatalogExportTests(CodexHomeMixin, unittest.TestCase):
         self.login()
         config_path, _catalog_path = export_files(self.settings)
         document = config_path.read_text(encoding="utf-8")
-        self.assertIn('model = "gpt-6.2-sol"', document)
+        self.assertIn('model = "gpt-6.3-astra"', document)
 
     def test_native_entry_slug_never_collides_with_a_profile_slug(self):
         self.login()

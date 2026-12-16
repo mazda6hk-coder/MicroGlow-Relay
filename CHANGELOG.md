@@ -27,6 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Native catalog snapshot refreshed to Codex desktop 26.1212.** Adds
+  `gpt-6.3-astra` passthrough and corrects the context windows for
+  `gpt-6.2-sol`, `gpt-6.1-sol` and `gpt-6.1-terra` (500k, not 272k).
 - `ResourcePoolNoMatchingBinding` is eligible for same-model failover.
 - The Models heading and its summary now align with the list's inner text
   gutter (48 design px), rather than hugging the outer page edge.

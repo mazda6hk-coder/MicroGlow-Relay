@@ -1154,7 +1154,18 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(profile, dict) and profile.get("_probe_single"):
             return profile
         try:
-            return same_model_group(profile, self.server.gateway.settings.profiles())
+            settings = self.server.gateway.settings
+            model = profile.get("model") if isinstance(profile, dict) else None
+            peers = []
+            if isinstance(model, str) and model:
+                # 同名跨供应商的 peers 必须走 include_key=True：settings.profiles()
+                # 返回 public 视图，secret/channel_secrets 已被剥掉，per-渠道的
+                # api_key 也只有 _with_keys 才会注入。用 public 版本组渠道，对端
+                # 渠道会拿到空 api_key，请求发出去 Authorization 为空，上游 401。
+                peers = [settings.profile(p["id"], include_key=True)
+                         for p in settings.profiles()
+                         if p.get("id") != profile.get("id") and p.get("model") == model]
+            return same_model_group(profile, peers)
         except Exception:
             return profile
 

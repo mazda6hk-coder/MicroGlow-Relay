@@ -3,6 +3,22 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.8] - 2026-12-24
+
+### Fixed
+
+- **Same-name cross-supplier failover channels now send their own API key.**
+  `_group_profile()` built the same-model group from the public profile view
+  (`settings.profiles()`), which strips `secret` / `channel_secrets`. Peer
+  channels therefore carried no `api_key`, so Relay sent no `Authorization`
+  header and upstreams answered 401 (for example "API key is required in
+  Authorization header" or "API 密钥无效"), surfacing in Codex as
+  `unexpected status 401 Unauthorized`. Peers are now loaded with
+  `include_key=True`, matching the legacy router path.
+- Regression test: `SameModelKeyTests.test_peer_channel_carries_its_own_api_key`
+  in `tests/test_failover_replay.py` routes a request to a same-model peer and
+  asserts the peer receives its own `Bearer` key.
+
 ## [1.7] - 2026-12-15
 
 ### Added

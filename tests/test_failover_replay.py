@@ -40,6 +40,7 @@ class FakeResponses:
     def __init__(self, mode):
         self.mode = mode
         self.requests = []
+        self.auth_headers = []
         outer = self
 
         class Endpoint(BaseHTTPRequestHandler):
@@ -49,6 +50,7 @@ class FakeResponses:
             def do_POST(self):
                 size = int(self.headers.get("Content-Length") or 0)
                 outer.requests.append(json.loads(self.rfile.read(size)))
+                outer.auth_headers.append(self.headers.get("Authorization"))
                 if outer.mode == "created-only":
                     events = [{"type": "response.created", "response": {
                         "id": "failed-primary", "status": "in_progress"}}]
@@ -201,6 +203,50 @@ class SameModelFailoverTests(unittest.TestCase):
         other = profile("http://c/v1/responses", model="different")
         result = same_model_group(same[0], [other])
         self.assertNotIn("_group_members", result)
+
+
+class SameModelKeyTests(unittest.TestCase):
+    """1.8 回归：同名跨供应商备用渠道必须各自带上自己的 API Key。
+
+    1.7 的 _group_profile 用 settings.profiles()（public 视图，secret 已被剥掉）
+    组合同名模型对端，对端渠道的 api_key 是空串，Authorization 头直接缺失，
+    上游回 401。这里用两把不同的 key 强制走到对端，验证发出去的是对端自己的 key。
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="mg-samekey-")
+        self.primary = FakeResponses("ok")
+        self.backup = FakeResponses("ok")
+        self.settings = Settings(Path(self.temp.name))
+        self.first_id = self.settings.upsert(profile(self.primary.url), "sk-primary")["id"]
+        self.backup_id = self.settings.upsert(
+            profile(self.backup.url, provider_name="备用云"), "sk-backup")["id"]
+        self.gateway = Gateway(self.settings, with_telemetry=False, load_activity=False)
+        self.gateway.start(0)
+        self.auth = {"Authorization": "Bearer " + self.settings.local_token()}
+        self.url = f"http://127.0.0.1:{self.gateway.port}/v1/responses"
+
+    def tearDown(self):
+        self.gateway.stop()
+        self.primary.close()
+        self.backup.close()
+        self.temp.cleanup()
+
+    def test_peer_channel_carries_its_own_api_key(self):
+        def second(population, weights=None, **_kwargs):
+            return [population[-1]]
+
+        with patch("channels.random.choices", side_effect=second):
+            response = httpx.post(
+                self.url, headers=self.auth, timeout=30, trust_env=False,
+                json={"model": self.first_id,
+                      "input": [{"role": "user", "content": [
+                          {"type": "input_text", "text": "ping"}]}],
+                      "stream": True})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(self.backup.requests), 1, "请求应被路由到同名备用渠道")
+        self.assertEqual(self.backup.auth_headers[-1], "Bearer sk-backup")
+        self.assertEqual(self.primary.auth_headers, [])
 
 
 if __name__ == "__main__":

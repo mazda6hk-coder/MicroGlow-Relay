@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import time
 import html
+import math
 import re
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QKeyEvent, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
@@ -111,12 +112,12 @@ def full_text_tip(widget, full_text):
     widget.setToolTip(full_text if widget.text() != full_text or not fits else "")
 
 
-def card(parent, rect, *, wash=False):
+def card(parent, rect, *, wash=False, border=None):
     w = QFrame(parent)
     w.setGeometry(*rect)
     w.setObjectName("finalCard")
     p = theme.current
-    w.setStyleSheet(f"QFrame#finalCard {{ background: {p.wash if wash else p.surface}; border: 1px solid {p.line}; border-radius: 10px; }}")
+    w.setStyleSheet(f"QFrame#finalCard {{ background: {p.wash if wash else p.surface}; border: 1px solid {border or p.line}; border-radius: 10px; }}")
     w.show()
     return w
 
@@ -512,7 +513,16 @@ def series_color(index):
     return QColor(theme.current.accent if index == 0 else theme.SERIES_COLORS[min(2, index - 1)])
 
 
+def tabular_font(font):
+    number_font = QFont(font)
+    number_font.setFeature(QFont.Tag.fromString("tnum"), 1)
+    return number_font
+
+
 class SharesChart(QWidget):
+    DAY_COLORS = ("#2F8179", "#567DAE", "#B66D61", "#806DA7", "#728286")
+    NIGHT_COLORS = ("#74BDAC", "#8BAADB", "#DF9E8E", "#B6A2D4", "#91A8B0")
+
     def __init__(self, parent, rect):
         super().__init__(parent); self.setGeometry(*rect)
         self.models, self.metric_key, self.total = {}, "requests", 0
@@ -521,32 +531,107 @@ class SharesChart(QWidget):
         self.models, self.metric_key, self.total = models, metric, total; self.update()
 
     def paintEvent(self, event):
-        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
-        groups = sorted(self.models.items(), key=lambda item: int(item[1].get(self.metric_key) or 0), reverse=True)
+        groups = sorted(((name, max(0, int(values.get(self.metric_key) or 0)))
+                         for name, values in self.models.items()),
+                        key=lambda item: item[1], reverse=True)
         if len(groups) > 4:
-            rest = sum(int(v.get(self.metric_key) or 0) for _, v in groups[4:])
-            groups = groups[:4] + [(tr("其他"), {self.metric_key: rest})]
-        total = sum(int(v.get(self.metric_key) or 0) for _, v in groups)
-        box = QRectF(32, 15, 144, 144)
-        p.setPen(QPen(QColor(theme.current.wash), 23)); p.setBrush(Qt.NoBrush); p.drawEllipse(box)
-        start = 90 * 16
-        for index, (_, values) in enumerate(groups):
-            span = round(360 * 16 * int(values.get(self.metric_key) or 0) / total) if total else 0
-            p.setPen(QPen(series_color(index), 23)); p.drawArc(box, start, -span); start -= span
-        p.setPen(QColor(theme.current.ink)); font = self.font(); font.setPixelSize(25); p.setFont(font)
-        center = tr("{0} 次").format(f"{self.total:,}") if self.metric_key == "requests" else token_text(total)
-        while p.fontMetrics().horizontalAdvance(center) > 164 and font.pixelSize() > 13:
-            font.setPixelSize(font.pixelSize() - 1); p.setFont(font)
-        p.drawText(QRectF(22, 15, 164, 144), Qt.AlignCenter, center if total else tr("暂无调用"))
-        font.setPixelSize(14); p.setFont(font)
-        peak = max((int(v.get(self.metric_key) or 0) for _, v in groups), default=1) or 1
-        for index, (name, values) in enumerate(groups):
-            y = 14 + index * min(63.333, (self.height() - 36) / max(1, len(groups) - 1))
-            p.setPen(QColor(theme.current.ink)); p.drawText(QRectF(235, y, 186, 22), Qt.AlignVCenter, p.fontMetrics().elidedText(name, Qt.ElideRight, 186))
-            value = int(values.get(self.metric_key) or 0)
-            p.setPen(Qt.NoPen); p.setBrush(QColor(theme.current.wash)); p.drawRoundedRect(QRectF(423, y + 9, 138, 8), 4, 4)
-            p.setBrush(series_color(index)); p.drawRoundedRect(QRectF(423, y + 9, 138 * value / peak, 8), 4, 4)
-            p.setPen(QColor(theme.current.ink)); p.drawText(QRectF(563, y, 44, 22), Qt.AlignRight | Qt.AlignVCenter, str(value) if self.metric_key == "requests" else token_text(value))
+            groups = groups[:4] + [(tr("其他"), sum(value for _, value in groups[4:]))]
+        total = sum(value for _, value in groups)
+        palette = theme.current
+        colors = [QColor(color) for color in (self.DAY_COLORS if palette.light else self.NIGHT_COLORS)]
+        track = QColor(palette.wash)
+        legend_left = min(204, self.width() * .31)
+        center = QPointF(legend_left / 2, self.height() / 2 - 3)
+        radius = max(1, min(65, legend_left / 2 - 15, self.height() / 2 - 16))
+        stroke = min(16, radius / 4)
+        ring = QRectF(center.x() - radius, center.y() - radius, radius * 2, radius * 2)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(track, stroke))
+        painter.drawEllipse(ring)
+
+        start = 90.0
+        cap_angle = math.degrees(stroke / radius)
+        for index, (_, value) in enumerate(groups):
+            if value <= 0:
+                continue
+            span = 360 * value / total
+            if value == total:
+                painter.setPen(QPen(colors[index], stroke))
+                painter.drawEllipse(ring)
+                break
+            gap = min(3.5, span / 3)
+            rounded = span > 2 * (gap + cap_angle)
+            if rounded:
+                gap += cap_angle
+            pen = QPen(colors[index], stroke)
+            pen.setCapStyle(Qt.RoundCap if rounded else Qt.FlatCap)
+            painter.setPen(pen)
+            painter.drawArc(ring, round(16 * (start - gap / 2)), -round(16 * (span - gap)))
+            start -= span
+
+        self._draw_total(painter, center, radius, total)
+        self._draw_legend(painter, legend_left, center.y(), groups, colors, track)
+
+    def _draw_total(self, painter, center, radius, total):
+        palette, font = theme.current, self.font()
+        width = max(1, 2 * radius - 36)
+        left = center.x() - width / 2
+        painter.setPen(QColor(palette.ink2))
+        font.setPixelSize(12)
+        painter.setFont(font)
+        if not total:
+            painter.drawText(QRectF(left, center.y() - 12, width, 24), Qt.AlignCenter, tr("暂无调用"))
+            return
+        requests = self.metric_key == "requests"
+        unit = tr("调用次数") if requests else "Token"
+        painter.drawText(QRectF(left, center.y() + 9, width, 20), Qt.AlignCenter, unit)
+        value = f"{self.total:,}" if requests else token_text(total)
+        font = tabular_font(font)
+        font.setPixelSize(28 if requests else 25)
+        font.setWeight(QFont.Weight.DemiBold)
+        while font.pixelSize() > 12 and QFontMetrics(font).horizontalAdvance(value) > width:
+            font.setPixelSize(font.pixelSize() - 1)
+        painter.setFont(font)
+        painter.setPen(QColor(palette.ink))
+        painter.drawText(QRectF(left, center.y() - 23, width, 34), Qt.AlignCenter, value)
+
+    def _draw_legend(self, painter, left, center_y, groups, colors, track):
+        font = self.font()
+        font.setPixelSize(13)
+        number_font = tabular_font(font)
+        value_width = 58
+        right = self.width()
+        name_left = left + 16
+        name_width = max(1, right - value_width - name_left - 8)
+        step = min(34, self.height() / max(1, len(groups)))
+        peak = max((value for _, value in groups), default=1) or 1
+        for index, (name, value) in enumerate(groups):
+            y = center_y + (index - (len(groups) - 1) / 2) * step
+            color = colors[index]
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(color)
+            painter.drawEllipse(QPointF(left + 4, y - 3), 3, 3)
+            painter.setBrush(track)
+            painter.drawRoundedRect(QRectF(name_left, y + 8, name_width, 3), 1.5, 1.5)
+            fill = QColor(color)
+            fill.setAlphaF(.64)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(name_left, y + 8, name_width * value / peak, 3), 1.5, 1.5)
+            painter.setPen(QColor(theme.current.ink))
+            painter.setFont(font)
+            name = painter.fontMetrics().elidedText(name, Qt.ElideRight, round(name_width))
+            painter.drawText(QRectF(name_left, y - 13, name_width, 20), Qt.AlignVCenter, name)
+            painter.setFont(number_font)
+            number = f"{value:,}" if self.metric_key == "requests" else token_text(value)
+            number_width = painter.fontMetrics().horizontalAdvance(number)
+            if number_width > value_width:
+                fitted = QFont(number_font)
+                fitted.setPixelSize(max(9, int(number_font.pixelSize() * value_width / number_width)))
+                painter.setFont(fitted)
+            painter.drawText(QRectF(right - value_width, y - 13, value_width, 20),
+                             Qt.AlignRight | Qt.AlignVCenter, number)
 
 
 class ErrorsChart(QWidget):
@@ -560,25 +645,50 @@ class ErrorsChart(QWidget):
         self.mitigated, self.errors = mitigated, errors; self.update()
 
     def paintEvent(self, event):
-        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing)
-        font = self.font(); font.setPixelSize(13); p.setFont(font)
-        cols = (0, 182, 446)
-        for x, title in zip(cols, ("类别", "已自动化解", "已告知 Agent")):
-            p.setPen(QColor(theme.current.ink2)); p.drawText(QRectF(x, 0, 170, 25), Qt.AlignVCenter, tr(title))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        palette = theme.current
+        font = self.font()
+        font.setPixelSize(13)
+        number_font = tabular_font(font)
+        metrics = QFontMetrics(font)
+        category_width = round(self.width() * .32)
+        column_width = (self.width() - category_width - 24) // 2
+        columns = ((0, category_width, "类别", Qt.AlignLeft),
+                   (category_width + 12, column_width, "已自动化解", Qt.AlignRight),
+                   (self.width() - column_width, column_width, "已告知 Agent", Qt.AlignRight))
+        p.setFont(font)
+        p.setPen(QColor(palette.ink2))
+        for x, width, title, alignment in columns:
+            p.drawText(QRectF(x, 0, width, 26), alignment | Qt.AlignVCenter,
+                       metrics.elidedText(tr(title), Qt.ElideRight, width))
         peak = max([1] + [int(v or 0) for v in self.mitigated.values()] + [int(v or 0) for v in self.errors.values()])
+        row_height = (self.height() - 27) / len(self.ROWS)
+        edge = QColor(theme._mix(palette.line, palette.surface, .34))
+        fill = QColor(palette.accent)
+        fill.setAlphaF(.55)
+        number_metrics = QFontMetrics(number_font)
+        widest_count = number_metrics.horizontalAdvance(tr("{0} 次").format(f"{peak:,}")) + 2
+        number_width = min(column_width, max(58, widest_count))
+        bar_width = max(0, column_width - number_width - 9)
         for index, (key, title) in enumerate(self.ROWS):
-            y = 25 + index * 33
-            p.setPen(QPen(QColor(theme.current.line), 1)); p.drawLine(QPointF(0, y), QPointF(self.width(), y))
-            p.setPen(QColor(theme.current.ink))
-            category_font = QFont(font)
-            while QFontMetrics(category_font).horizontalAdvance(tr(title)) > 165 and category_font.pixelSize() > 10:
-                category_font.setPixelSize(category_font.pixelSize() - 1)
-            p.setFont(category_font); p.drawText(QRectF(0, y, 165, 33), Qt.AlignVCenter, tr(title)); p.setFont(font)
-            for column, values in ((1, self.mitigated), (2, self.errors)):
-                count = int(values.get(key) or 0); x = cols[column]
-                peak = max([1] + [int(v or 0) for v in values.values()])
+            y = 26 + index * row_height
+            p.setPen(edge)
+            p.drawLine(QPointF(0, y), QPointF(self.width(), y))
+            p.setFont(font)
+            p.setPen(QColor(palette.ink))
+            p.drawText(QRectF(0, y, category_width, row_height), Qt.AlignVCenter,
+                       metrics.elidedText(tr(title), Qt.ElideRight, category_width))
+            p.setFont(number_font)
+            for (x, width, _, _), values in zip(columns[1:], (self.mitigated, self.errors)):
+                count = int(values.get(key) or 0)
                 if count:
-                    p.setPen(Qt.NoPen); p.setBrush(QColor(theme.current.accent)); p.drawRoundedRect(QRectF(x, y + 14, 70 * count / peak, 6), 3, 3)
-                p.setPen(QColor(theme.current.ink if count else theme.current.ink2))
-                p.drawText(QRectF(x + (80 if count else 0), y, 90, 33), Qt.AlignVCenter, tr("{0} 次").format(count))
-        p.setPen(QPen(QColor(theme.current.line), 1)); p.drawLine(QPointF(0, 223), QPointF(self.width(), 223))
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(fill)
+                    p.drawRoundedRect(QRectF(x, y + row_height / 2 - 2, bar_width * count / peak, 4), 2, 2)
+                p.setPen(QColor(palette.ink if count else palette.ink2))
+                text = number_metrics.elidedText(tr("{0} 次").format(f"{count:,}"), Qt.ElideLeft, number_width)
+                p.drawText(QRectF(x + width - number_width, y, number_width, row_height),
+                           Qt.AlignRight | Qt.AlignVCenter, text)
+        p.setPen(edge)
+        p.drawLine(QPointF(0, self.height() - 1), QPointF(self.width(), self.height() - 1))

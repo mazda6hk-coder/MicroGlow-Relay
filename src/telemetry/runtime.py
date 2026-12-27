@@ -6,7 +6,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import inspect
 from pathlib import Path
-from queue import Empty, Full, Queue
+from queue import Queue
 import threading
 import time
 
@@ -15,11 +15,12 @@ from .channel import CHANNELS
 from .store import TelemetryAggregator, TelemetryBatchStore, TelemetryDatabase, error_category_for_status
 
 
-# 正常退出的整段上传预算（秒）。单批实测约 1.3~2.5 秒（公网 TLS + POST +
-# 入库），旧值把预算压在 3 秒内，积压批次常常传到一半就被进程退出掐断。
-TELEMETRY_EXIT_UPLOAD_SECONDS = 20.0
+# 正常退出的遥测预算（秒），涵盖聚合收尾、封批及网络等待。
+# 单批公网实测约 1.3~2.5 秒，余量耗尽时后续批次留待下次退出。
+TELEMETRY_EXIT_UPLOAD_SECONDS = 4.0
 # 剩下的时间不够跑完一批就不要开新批次，留到下一次正常退出重试。
 TELEMETRY_MIN_UPLOAD_SECONDS = 2.0
+TELEMETRY_QUEUE_CAPACITY = 2048
 
 
 def _accepts_timeout(uploader) -> bool:
@@ -51,7 +52,10 @@ class TelemetryRuntime:
         self.database = TelemetryDatabase(self.directory)
         self.aggregator = TelemetryAggregator(self.database, self.consent)
         self.batches = TelemetryBatchStore(self.database, self.consent)
-        self.queue: Queue[dict] = Queue(maxsize=2048)
+        # 停止哨兵有独立容量，即使队列已经接满普通事件也能排到末尾。
+        self.queue: Queue[dict | None] = Queue(maxsize=TELEMETRY_QUEUE_CAPACITY + 1)
+        self._queue_lock = threading.Lock()
+        self._stopping = False
         self._worker = threading.Thread(target=self._run, daemon=True, name="microglow-telemetry-local")
         self._worker.start()
 
@@ -123,19 +127,18 @@ class TelemetryRuntime:
             "call_channel": call_channel,
             "occurred_at": datetime.now(timezone.utc),
         }
-        try:
-            self.queue.put_nowait(event)
-            return True
-        except Full:
-            self._safe_error("AGGREGATE_QUEUE_FULL")
-            return False
+        with self._queue_lock:
+            if self._stopping:
+                return False
+            if self.queue.qsize() < self.queue.maxsize - 1:
+                self.queue.put_nowait(event)
+                return True
+        self._safe_error("AGGREGATE_QUEUE_FULL")
+        return False
 
     def _run(self) -> None:
         while True:
-            try:
-                event = self.queue.get(timeout=0.5)
-            except Empty:
-                continue
+            event = self.queue.get()
             if event is None:       # stop() 的哨兵：退出循环
                 self.queue.task_done()
                 return
@@ -147,21 +150,12 @@ class TelemetryRuntime:
                 self.queue.task_done()
 
     def stop(self, timeout: float = 1.0) -> None:
-        """让本地聚合线程退出（不发网络请求）。
-
-        没有这一步，每构造一次 Gateway 就多一条永不退出的守护线程，
-        并且都攥着各自目录里的 SQLite 连接。应用内只有一条 Gateway 时
-        看不出来；测试/反复启停时是几十条线程与已删目录的文件句柄，
-        会在退出阶段之外的时间点给进程带来 C 层访问冲突。
-        """
-        worker = getattr(self, "_worker", None)
-        if worker is None or not worker.is_alive():
-            return
-        try:
-            self.queue.put_nowait(None)
-        except Full:
-            pass
-        worker.join(timeout=max(0.0, float(timeout)))
+        """Close the queue, drain accepted counters and wait within the caller's budget."""
+        with self._queue_lock:
+            if not self._stopping:
+                self._stopping = True
+                self.queue.put_nowait(None)
+        self._worker.join(timeout=max(0.0, float(timeout)))
 
     def checkpoint(self, timeout: float = 0.25) -> dict | None:
         """Best-effort local sealing only; this method never performs network I/O."""
@@ -197,6 +191,7 @@ class TelemetryRuntime:
         except Exception:
             self._safe_error("BATCH_LIST_FAILED")
             return 0
+        accepts_timeout = deadline is not None and _accepts_timeout(self.uploader)
         for batch in batches:
             # ``list_retryable`` yields ``read()`` records, so the identifier lives
             # inside the payload; the top-level lookup stays for flattened callers.
@@ -215,10 +210,15 @@ class TelemetryRuntime:
                 break
             try:
                 self.batches.set_state(batch_id, "uploading")
-                if remaining is None or not _accepts_timeout(self.uploader):
-                    response = self.uploader.upload(payload)
-                else:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.batches.set_state(batch_id, "pending")
+                        break
+                if accepts_timeout:
                     response = self.uploader.upload(payload, timeout=remaining)
+                else:
+                    response = self.uploader.upload(payload)
                 if self.batches.apply_upload_response(batch_id, response):
                     acknowledged += 1
             except Exception:
@@ -232,8 +232,11 @@ class TelemetryRuntime:
     def flush(self, timeout: float = TELEMETRY_EXIT_UPLOAD_SECONDS) -> int:
         """本地封批 + 一次有截止时间的上传；用于正常退出。"""
         budget = max(0.0, float(timeout))
+        if not budget:
+            return 0
+        deadline = time.monotonic() + budget
         self.checkpoint(timeout=min(0.25, budget))
-        return self.upload_pending(deadline=time.monotonic() + budget)
+        return self.upload_pending(deadline=deadline)
 
     def _safe_error(self, code: str) -> None:
         self.write_safe_error(self.directory, code)

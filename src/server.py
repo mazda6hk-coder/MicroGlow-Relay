@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from adapters import (AnthropicClientWriter, ProtocolFailure, ResponseBuilder,
+from adapters import (MAX_SSE_EVENT_CHARS, AnthropicClientWriter, ProtocolFailure, ResponseBuilder,
                       adapt_reasoning_input, anthropic_error_body,
                       anthropic_message_from_response, anthropic_request_to_responses,
                       anthropic_terminal, compact_json, estimate_tokens_for_messages,
@@ -24,6 +24,7 @@ from adapters import (AnthropicClientWriter, ProtocolFailure, ResponseBuilder,
                       lesson_actions_from_error)
 from records import ActivityLog, ReasoningCache
 from trip_ledger import TripLedger
+from telemetry.runtime import TELEMETRY_EXIT_UPLOAD_SECONDS
 from telemetry.store import error_category_for_status
 from storage import (APP_NAME, ENDPOINT_SUFFIXES, ROUTER_MODEL, VERSION,
                     is_retired_router_model, redact)
@@ -225,7 +226,6 @@ SLOT_WAIT_SECONDS = 30.0
 REQUEST_READ_TIMEOUT_SECONDS = 30.0
 RESPONSE_SOCKET_TIMEOUT_SECONDS = 300.0
 # 退出时同步等待上传线程的时间；剩余预算交给非守护线程在解释器退出前跑完。
-TELEMETRY_EXIT_JOIN_SECONDS = 1.5
 # 停机时给在途流的时间上限；超过就强断，避免退出卡住。
 STOP_DRAIN_SECONDS = 5.0
 LOCAL_RESTART_MESSAGE = "本地服务正在停止，本次请求已中断。"
@@ -406,7 +406,7 @@ PREFETCH_SSE_FIRST_EVENT = True
 
 
 def _prefetch_first_event(lines) -> list:
-    """Read lines up to the end of the first real SSE event.
+    """Read up to the first SSE event or the start of a bare JSON body.
 
     ``lines`` is the response's one and only line iterator: httpx refuses to
     hand out a second one, so it must be consumed here and then handed back to
@@ -416,18 +416,26 @@ def _prefetch_first_event(lines) -> list:
     happened before any response header.
     """
     buffered = []
+    size = 0
     for raw in lines:
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
-        buffered.append(line)
-        if not line.strip() and any(entry.startswith("data:") for entry in buffered):
+        if line.startswith("data:"):
+            size += len(line) + 1
+            if size > MAX_SSE_EVENT_CHARS:
+                raise ProtocolFailure("上游单个流式事件过大。", 502, "upstream_event_too_large")
+            buffered.append(line)
+        elif not line.strip() and buffered:
+            buffered.append("")
             return buffered
-    if any(entry.startswith("data:") for entry in buffered):
+        elif not buffered and line.lstrip().startswith("{"):
+            return [line]
+    if buffered:
         return buffered
     raise httpx.RemoteProtocolError("上游在返回任何事件数据前就关闭了连接。")
 
 
 def _replay(primed, lines):
-    """Yield the pre-read lines before the live stream so nothing is lost."""
+    """Yield prefetched payload lines before the rest of the stream."""
     for line in primed:
         yield line
     for line in lines:
@@ -838,25 +846,19 @@ class Handler(BaseHTTPRequestHandler):
                 profile = self._profile_for(requested)
             except ProtocolFailure:
                 profile = None
-        explicit = None
-        try:
-            for item in settings.profiles():
-                if item.get("protocol") == "images":
-                    explicit = settings.profile(item["id"], include_key=True)
-                    break
-        except ValueError:
-            explicit = None
+        selected_id, profiles = settings.routing_profiles()
+        explicit = next((item for item in profiles if item.get("protocol") == "images"), None)
         # 请求命中的不是图像配置时，显式图像配置优先；否则才复用文本主机。
         if explicit is not None and (profile is None or profile.get("protocol") != "images"):
             return explicit
         if profile is not None:
             return profile
-        try:
-            return settings.selected(include_key=True)
-        except ValueError:
-            raise ProtocolFailure(
-                "尚未配置可用的图像模型。请在 Relay 中添加一个图像供应商。",
-                404, "image_model_not_configured") from None
+        selected = next((item for item in profiles if item["id"] == selected_id), None)
+        if selected is not None:
+            return selected
+        raise ProtocolFailure(
+            "尚未配置可用的图像模型。请在 Relay 中添加一个图像供应商。",
+            404, "image_model_not_configured")
 
     @staticmethod
     def _image_candidates(profile: dict, path: str) -> list[str]:
@@ -904,6 +906,7 @@ class Handler(BaseHTTPRequestHandler):
         status = 500
         profile = None
         body = None
+        upstream_model = None
         failure_message = ""
         try:
             try:
@@ -914,11 +917,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise ProtocolFailure("请求体必须是 JSON 对象。")
             requested = body.get("model") if isinstance(body.get("model"), str) else ""
             profile = self._image_profile(requested)
+            profile = self.server.gateway.settings.with_routing_key(profile)
             payload_body = dict(body)
             # 显式图像配置以配置里的出口名为准；复用文本主机时保留调用方
             # 指定的图像模型名（聚合站靠它区分能力）。
-            payload_body["model"] = (profile["model"] if profile.get("protocol") == "images"
-                                     else requested or profile["model"])
+            upstream_model = (profile["model"] if profile.get("protocol") == "images"
+                              else requested or profile["model"])
+            payload_body["model"] = upstream_model
             payload = compact_json(payload_body).encode("utf-8")
             headers = upstream_headers(profile)
             headers["Accept"] = "application/json"
@@ -980,19 +985,21 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 requested_model = body.get("model") if isinstance(body, dict) else None
                 record = profile or _unresolved_profile(str(requested_model or ""))
-                self.server.gateway.activity.add(
-                    profile=record,
-                    elapsed=time.monotonic() - began,
-                    status=status,
-                    message="" if 200 <= status < 300 else failure_message,
-                    request_model=requested_model,
-                    client="images",
-                )
+                if self.server.gateway.activity is not None:
+                    self.server.gateway.activity.add(
+                        profile=record,
+                        elapsed=time.monotonic() - began,
+                        status=status,
+                        message="" if 200 <= status < 300 else failure_message,
+                        request_model=requested_model,
+                        client="images",
+                    )
             except Exception:  # noqa: BLE001 - 统计失败不影响已完成的响应
                 pass
+            target = profile or {}
             self.server.gateway.log_request_result(
-                status, time.monotonic() - began, {},
-                (profile or {}).get("model"))
+                status, time.monotonic() - began, {}, upstream_model or target.get("model"),
+                provider=target.get("provider_name") or target.get("provider"))
 
     def do_GET(self):
         path = urlsplit(self.path).path
@@ -1046,52 +1053,36 @@ class Handler(BaseHTTPRequestHandler):
     def _profile_for(self, model: str):
         if is_retired_router_model(model):
             raise ProtocolFailure("旧路由模型已停用，请在 Relay 中重新接入。", 404, "model_retired")
+        gateway = self.server.gateway
+        override = gateway.selected_override if model == ROUTER_MODEL else None
+        if override is not None and override.get("_probe_single"):
+            return dict(override)
+        # 同一份配置快照参与整轮路由。只有实际尝试的渠道才打开密钥保险箱。
+        selected_id, profiles = gateway.settings.routing_profiles()
         if model == ROUTER_MODEL:
-            override = self.server.gateway.selected_override
-            if override is not None:
-                return self._group_profile(dict(override))
-            try:
-                selected = self.server.gateway.settings.selected(include_key=True)
-                peers = [p for p in self.server.gateway.settings.profiles()
-                         if p["model"] == selected["model"] and p["id"] != selected["id"]]
-                if peers:
-                    selected["_group_members"] = [dict(selected)] + [
-                        self.server.gateway.settings.profile(p["id"], include_key=True) for p in peers]
-                return selected
-            except ValueError:
+            selected = (dict(override) if override is not None else
+                        next((item for item in profiles if item["id"] == selected_id), None))
+            if selected is None:
                 # 「还没选模型」是配置状态，不是本程序故障：不能冒充 500。
                 raise ProtocolFailure("尚未选择模型，请在 Relay 中选择一个模型。",
-                                      404, "model_not_selected") from None
-        try:
-            return self._group_profile(
-                self.server.gateway.settings.profile(model, include_key=True))
-        except ValueError:
-            pass
+                                      404, "model_not_selected")
+            return same_model_group(selected, profiles)
+        profile = next((item for item in profiles if item["id"] == model), None)
+        if profile is not None:
+            return same_model_group(profile, profiles)
         # 友好名别名：Codex 目录与 Claude /model 共用（model_names.py）。
         # id 永远优先，友好名只在 id 不命中时接管。
-        friendly = resolve_friendly(self.server.gateway.settings.profiles(), model)
+        friendly = resolve_friendly(profiles, model)
         if friendly is not None:
-            try:
-                return self._group_profile(self.server.gateway.settings.profile(
-                    str(friendly["id"]), include_key=True))
-            except ValueError:
-                pass      # 刚解析到就被删了，按未配置继续往下走
+            return same_model_group(friendly, profiles)
         # 宽松 B′：原生 slug 透传。顺序是「profile ID → 原生 slug → 404」——
         # 同名配置永远优先，原生 slug 只在没有同名配置时才接管。
         if is_native_slug(model):
-            profile = None
-            target = resolve_native_target(self.server.gateway.settings.profiles(), model)
+            target = resolve_native_target(profiles, model)
             if target is not None:
-                try:
-                    profile = self.server.gateway.settings.profile(
-                        str(target["id"]), include_key=True)
-                except ValueError:
-                    profile = None      # 刚查到就被删了，按未配置处理
-            if profile is not None:
                 # 出口模型名按请求覆盖：三路协议都从 profile["model"] 取名
                 # （adapters.py:238 / 295 / 665），所以不用改 adapters。
-                profile["model"] = model
-                return self._group_profile(profile)
+                return same_model_group(dict(target, model=model), profiles)
             # 没有同名配置时走官方直通：认证用本机 Codex 登录态，
             # 请求头跟着客户端走（会话/线程/功能开关都在里面）。
             direct = native_profile(model)
@@ -1149,25 +1140,6 @@ class Handler(BaseHTTPRequestHandler):
                 delta = event.get("delta") or {}
                 return bool(delta.get("text") or delta.get("partial_json") or delta.get("thinking"))
         return False
-
-    def _group_profile(self, profile):
-        if isinstance(profile, dict) and profile.get("_probe_single"):
-            return profile
-        try:
-            settings = self.server.gateway.settings
-            model = profile.get("model") if isinstance(profile, dict) else None
-            peers = []
-            if isinstance(model, str) and model:
-                # 同名跨供应商的 peers 必须走 include_key=True：settings.profiles()
-                # 返回 public 视图，secret/channel_secrets 已被剥掉，per-渠道的
-                # api_key 也只有 _with_keys 才会注入。用 public 版本组渠道，对端
-                # 渠道会拿到空 api_key，请求发出去 Authorization 为空，上游 401。
-                peers = [settings.profile(p["id"], include_key=True)
-                         for p in settings.profiles()
-                         if p.get("id") != profile.get("id") and p.get("model") == model]
-            return same_model_group(profile, peers)
-        except Exception:
-            return profile
 
     def _consume_upstream(self, body: dict, names, protocol: str,
                           primed: list, upstream_lines) -> dict:
@@ -1301,6 +1273,17 @@ class Handler(BaseHTTPRequestHandler):
     def _current_key(self) -> str:
         return (getattr(self, "_channel_profile", None) or {}).get("api_key", "")
 
+    def _prepare_channel_request(self, body, profile):
+        gateway = self.server.gateway
+        suffix, payload, names, protocol = prepare_request(body, profile, gateway.reasoning)
+        # 已验证的降级动作只能用于同一个供应商和模型。
+        provider = profile.get("provider_name") or profile.get("provider") or ""
+        lesson = gateway.settings.shape_lessons().get(f"{provider}|{profile.get('model') or ''}", {})
+        actions = lesson.get("actions", [])
+        if actions:
+            payload, _ = apply_lessons(payload, actions)
+        return suffix, payload, names, protocol
+
     def do_POST(self):
         path = urlsplit(self.path).path
         self.client_protocol = "anthropic" if path in {"/messages", "/v1/messages"} else "responses"
@@ -1353,7 +1336,23 @@ class Handler(BaseHTTPRequestHandler):
         self._channel_profile = None
         # 化解波动：首次失败原因（口径 2026-11-10）。成功且非空 = 被救活。
         first_failure_reason = ""
-        first_failure_box = [first_failure_reason]
+        first_failed_provider = ""
+        switched_channel = False
+
+        def remember_failure(code, error):
+            nonlocal first_failure_reason, first_failed_provider
+            if first_failure_reason:
+                return
+            first_failed_provider = profile.get("provider_name") or profile.get("provider") or ""
+            if code == 429:
+                first_failure_reason = "rate_limit"
+            elif code == 504 or isinstance(error, httpx.TimeoutException):
+                first_failure_reason = "timeout"
+            elif code == 400:
+                first_failure_reason = "transient_400"
+            else:
+                first_failure_reason = "unavailable"
+
         with self.server.gateway.lock:
             self.server.gateway._inflight += 1
         began = time.monotonic()
@@ -1402,14 +1401,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ProtocolFailure(str(error), 503, "no_enabled_channel") from error
             else:
                 channel_index = -1
+            profile = self.server.gateway.settings.with_routing_key(profile, channel_index)
             self._channel_profile = profile
             self._log_usage = log_usage
-            suffix, payload, names, protocol = prepare_request(body, profile, self.server.gateway.reasoning)
-            # 形状教训预洗：同供应商×模型 已验证有效的降级动作，直接套用，避免白打 400。
-            _lesson_key = f"{profile.get('provider_name') or profile.get('provider') or ''}|{profile.get('model') or ''}"
-            _lessons = self.server.gateway.settings.shape_lessons().get(_lesson_key, {}).get("actions", [])
-            if _lessons:
-                payload, _lc = apply_lessons(payload, _lessons)
+            suffix, payload, names, protocol = self._prepare_channel_request(body, profile)
             # 并发上限见 MAX_UPSTREAM_CONCURRENCY；满了先排队，只有排到超时才回 429。
             wait = min(
                 SLOT_WAIT_SECONDS,
@@ -1422,20 +1417,18 @@ class Handler(BaseHTTPRequestHandler):
                 raise ProtocolFailure("本地并发已满，请稍后重试。", 429, "local_busy")
             with self.server.gateway.lock:
                 self.server.gateway.active_requests += 1
+
             def _on_upstream_retry(code, attempt, delay, error, note=""):
-                if not first_failure_box[0]:
-                    if code is None:
-                        first_failure_box[0] = "timeout" if isinstance(error, httpx.TimeoutException) else "unavailable"
-                    elif code == 429:
-                        first_failure_box[0] = "rate_limit"
-                    elif code == 400:
-                        first_failure_box[0] = "transient_400"
-                    else:
-                        first_failure_box[0] = "unavailable"
+                remember_failure(code, error)
                 self.server.gateway.log(
                     "warning", note or (
                         ("上游状态 {0}".format(code) if code is not None else "上游连接失败")
                         + f" · 发送客户端响应前重试 {attempt} 次 · 等待 {delay:g}s"))
+
+            def _on_lesson(actions):
+                self.server.gateway.settings.record_shape_lesson(
+                    profile.get("provider_name") or profile.get("provider") or "",
+                    profile.get("model") or "", actions)
 
             attempted_channels = set()
             failed_for_recovery = []
@@ -1453,9 +1446,7 @@ class Handler(BaseHTTPRequestHandler):
                         with _upstream_stream(
                             client, profile, payload, channel_deadline, _on_upstream_retry,
                             lambda message: self.server.gateway.log("warning", message),
-                            on_lesson=lambda acts: self.server.gateway.settings.record_shape_lesson(
-                                profile.get("provider_name") or profile.get("provider") or "",
-                                profile.get("model") or "", acts),
+                            on_lesson=_on_lesson if self.server.gateway.activity is not None else None,
                             protocol=protocol,
                         ) as (upstream, attempt, primed, upstream_lines):
                             final = self._consume_upstream(body, names, protocol, primed, upstream_lines)
@@ -1466,8 +1457,7 @@ class Handler(BaseHTTPRequestHandler):
                                 else:
                                     self._write_json(200, final)
                     status = 200
-                    if first_failure_box[0] == "switched_channel":
-                        self.server.gateway.log("success", f"备用线路已接通 · {profile.get('provider_name') or profile.get('provider') or '备用渠道'} · 本轮完整重算成功")
+                    if switched_channel:
                         self.server.gateway.recover_channels(failed_for_recovery)
                     if channel_index >= 0:
                         router.mark_success(channel_index, profile.get("id", ""))
@@ -1483,7 +1473,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not recoverable or self.server.gateway._stopping:
                         raise
                     if channel_index >= 0:
-                        cooldown = router.mark_failure(channel_index, profile.get("id", ""))
+                        router.mark_failure(channel_index, profile.get("id", ""))
                     if (self.streaming_started or not remaining_channels
                             or time.monotonic() >= request_deadline):
                         raise
@@ -1491,21 +1481,24 @@ class Handler(BaseHTTPRequestHandler):
                         next_profile, next_index = router.select(route_profile, exclude=attempted_channels)
                     except ValueError:
                         raise error
-                    if not first_failure_box[0]:
-                        first_failure_box[0] = ("rate_limit" if upstream_status == 429 else
-                            "timeout" if isinstance(error, httpx.TimeoutException) or upstream_status == 504 else "unavailable")
+                    remember_failure(upstream_status, error)
                     failed_for_recovery.append((dict(profile), channel_index))
-                    old_provider = (profile.get("provider_name") or profile.get("provider") or f"渠道 {channel_index + 1}")
-                    reason = f"HTTP {upstream_status}" if upstream_status is not None else type(error).__name__
-                    self.server.gateway.log("warning", f"{old_provider} 故障（{reason}）· 冷却 {cooldown:g}s")
+                    old_provider = profile.get("provider_name") or profile.get("provider") or "原"
+                    new_provider = next_profile.get("provider_name") or next_profile.get("provider") or "备用"
+                    if profile.get("id") == next_profile.get("id"):
+                        message = f"{old_provider}的渠道 {channel_index + 1} 异常，已切换至渠道 {next_index + 1} 接续任务。"
+                    else:
+                        source = old_provider if old_provider.endswith("供应商") else f"{old_provider}供应商"
+                        target = new_provider if new_provider.endswith("供应商") else f"{new_provider}供应商"
+                        message = f"{source}异常，已切换至{target}的同名模型接续任务。"
                     profile, channel_index = next_profile, next_index
-                    new_provider = (profile.get("provider_name") or profile.get("provider") or f"渠道 {channel_index + 1}")
-                    first_failure_box[0] = "switched_channel"
-                    self.server.gateway.log("warning", f"已切备用线路 · {old_provider} → {new_provider} · 本轮上下文完整重算")
+                    profile = self.server.gateway.settings.with_routing_key(profile, channel_index)
+                    switched_channel = True
+                    self.server.gateway.log("warning", message)
                     self._channel_profile = profile
                     log_usage.clear()
                     # 旧流所有事件作废；用备用 profile 将整轮原始上下文重新适配、重算。
-                    suffix, payload, names, protocol = prepare_request(body, profile, self.server.gateway.reasoning)
+                    suffix, payload, names, protocol = self._prepare_channel_request(body, profile)
         except ProtocolFailure as error:
             status = error.status
             failure_message = str(error)
@@ -1564,7 +1557,7 @@ class Handler(BaseHTTPRequestHandler):
                 # 这一笔，否则成功率的分母会漏掉一次真实尝试。
                 # 占位 profile 不带供应商与模型，因此不进模型占比、也不上遥测。
                 profile = _unresolved_profile(body["model"])
-            if profile:
+            if profile and self.server.gateway.activity is not None:
                 usage = usage if isinstance(usage, dict) else {}
                 # 只保留分类 + 脱敏后的上游正文：分类字段口径不变，正文用于复盘。
                 category = error_category_for_status(status)
@@ -1581,23 +1574,28 @@ class Handler(BaseHTTPRequestHandler):
                 cached_tokens, reasoning_tokens = usage_detail_counts(log_usage)
                 if cached_tokens is None and reasoning_tokens is None:
                     cached_tokens, reasoning_tokens = usage_detail_counts(usage)
-                self.server.gateway.activity.add(
-                    profile=profile,
-                    elapsed=time.monotonic() - began,
-                    status=status,
-                    input_tokens=usage.get("input_tokens", 0),
-                    output_tokens=usage.get("output_tokens", 0),
-                    cached_tokens=cached_tokens,
-                    cache_creation_input_tokens=(log_usage or usage or {}).get("cache_creation_input_tokens"),
-                    channel_index=channel_index,
-                    reasoning_tokens=reasoning_tokens,
-                    message=summary,
-                    # 记下请求侧 model：profile 的 model 是出口名，两者不是一回事。
-                    request_model=body.get("model"),
-                    client=self.client_protocol,
-                    # 化解波动：成功且非空 = 这次请求被重试/换渠道救活了。
-                    mitigated=first_failure_box[0] if 200 <= status < 300 else "",
-                )
+                try:
+                    self.server.gateway.activity.add(
+                        profile=profile,
+                        elapsed=time.monotonic() - began,
+                        status=status,
+                        input_tokens=usage.get("input_tokens", 0),
+                        output_tokens=usage.get("output_tokens", 0),
+                        cached_tokens=cached_tokens,
+                        cache_creation_input_tokens=(log_usage or usage or {}).get("cache_creation_input_tokens"),
+                        channel_index=channel_index,
+                        reasoning_tokens=reasoning_tokens,
+                        message=summary,
+                        # 记下请求侧 model：profile 的 model 是出口名，两者不是一回事。
+                        request_model=body.get("model"),
+                        client=self.client_protocol,
+                        mitigated=first_failure_reason if 200 <= status < 300 else "",
+                        switched_channel=switched_channel,
+                        first_failure_reason=first_failure_reason,
+                        failed_provider=first_failed_provider,
+                    )
+                except Exception as error:  # noqa: BLE001 - 统计不能阻断已完成的请求
+                    self.server.gateway.log("warning", f"用量记录失败（{type(error).__name__}）。")
                 if resolved:
                     self.server.gateway.record_telemetry(
                         profile,
@@ -1606,12 +1604,14 @@ class Handler(BaseHTTPRequestHandler):
                         input_tokens=usage.get("input_tokens", 0),
                         output_tokens=usage.get("output_tokens", 0),
                     )
+            target = profile or {}
             self.server.gateway.log_request_result(
                 status, time.monotonic() - began, log_usage,
-                (profile or {}).get("model") or (
+                target.get("model") or (
                     body.get("model") if isinstance(body, dict)
                     and isinstance(body.get("model"), str) else None),
-                mitigated=first_failure_box[0] if 200 <= status < 300 else "")
+                provider=target.get("provider_name") or target.get("provider"),
+                mitigated=first_failure_reason if 200 <= status < 300 else "")
             with self.server.gateway.lock:
                 self.server.gateway._inflight -= 1
 
@@ -1625,15 +1625,15 @@ class LocalServer(ThreadingHTTPServer):
 
 
 class Gateway:
-    def __init__(self, settings, *, with_telemetry: bool = True, load_activity: bool = True):
+    def __init__(self, settings, *, with_telemetry: bool = True, load_activity: bool = True,
+                 record_activity: bool = True):
         self.settings = settings
-        # 连接测试只需要往 usage 追加一行，不需要把整份历史读进内存。
-        self.activity = ActivityLog(settings.directory, load=load_activity)
-        # Trip 清零快照账本（任务书第 5 节）：仅存本机数据目录。
-        self.trip_ledger = TripLedger(settings.directory)
-        self.reasoning = ReasoningCache(settings.directory)
+        # 自动恢复探活不读写用户用量、Trip 和会话推理缓存。
+        self.activity = ActivityLog(settings.directory, load=load_activity) if record_activity else None
+        self.trip_ledger = TripLedger(settings.directory) if record_activity else None
+        self.reasoning = ReasoningCache(settings.directory) if record_activity else None
         # 连接测试等短命网关不需要遥测运行时，避免每次探活泄漏线程与 SQLite 句柄。
-        self.telemetry = self._create_telemetry(settings) if with_telemetry else None
+        self.telemetry = self._create_telemetry(settings) if with_telemetry and record_activity else None
         self.selected_override = None
         self.httpd = None
         self.thread = None
@@ -1744,7 +1744,7 @@ class Gateway:
                 provider = source.get("provider_name") or source.get("provider") or f"渠道 {index + 1}"
                 test_profile = dict(source, channels=[], _group_members=[], _probe_single=True)
                 try:
-                    probe_profile(self.settings, test_profile)
+                    probe_profile(self.settings, test_profile, automatic=True)
                 except Exception as error:
                     self.log("warning", f"原渠道探活未通过（{type(error).__name__}）· {provider} · 继续使用备用线路")
                     continue
@@ -1766,8 +1766,9 @@ class Gateway:
                 pass
 
     def log_request_result(self, status: int, elapsed: float, usage: dict | None,
-                           model: str | None = None, *, mitigated: str = ""):
-        """Only outcome, duration, known token totals and the routed model name.
+                           model: str | None = None, *, provider: str | None = None,
+                           mitigated: str = ""):
+        """Record the outcome, timing, counters and selected upstream identifiers.
 
         0.6 的核心价值就是「一条会话内按 /model 切模型」，因此实时日志必须能看出
         这一笔走了哪条配置；模型名是本地已存配置的标识，不是请求正文，仍然不落盘
@@ -1779,7 +1780,7 @@ class Gateway:
         cached, reasoning = usage_detail_counts(usage)
         ok = 200 <= status < 300
         result = {"ok": ok, "elapsed": elapsed, "tokens": tokens,
-                  "cached": cached, "reasoning": reasoning, "model": model or "",
+                  "cached": cached, "reasoning": reasoning, "model": model or "", "provider": provider or "",
                   "status": int(status), "mitigated": mitigated if ok else ""}
         token_text = f"{tokens:,}" if tokens is not None else "未知"
         self.log("success" if ok else "error",
@@ -1865,29 +1866,27 @@ class Gateway:
             pass
         runtime = getattr(self, "telemetry", None)
         if runtime is not None:
-            # 退出时做一次有上限的上传尝试；失败静默，批次保留待下次重试。
+            deadline = time.monotonic() + TELEMETRY_EXIT_UPLOAD_SECONDS
+
+            def finish_telemetry():
+                try:
+                    runtime.stop(timeout=max(0.0, deadline - time.monotonic()))
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        runtime.flush(timeout=remaining)
+                except Exception:  # noqa: BLE001 - 遥测退出失败由下次退出重试
+                    pass
+
+            # 超时传输不得滞留进程。即使中断在 uploading，下次启动也会恢复为 pending。
             try:
-                def flush_exit():
-                    try:
-                        runtime.flush()
-                    except Exception:
-                        pass
-                # 线程必须是非守护的：守护线程会被解释器退出直接掐断，
-                # 批次只传到一半就没了，后面的积压批次永远轮不到。
                 worker = threading.Thread(
-                    target=flush_exit,
-                    daemon=False,
+                    target=finish_telemetry,
+                    daemon=True,
                     name="microglow-telemetry-exit-upload",
                 )
                 worker.start()
-                # 只同步等一小段，界面不会卡住；剩下的预算留给退出阶段跑完。
-                worker.join(timeout=TELEMETRY_EXIT_JOIN_SECONDS)
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
             except Exception:
-                pass
-            # 上传线程跑完后回收本地聚合线程：退出路径上一条都不该留。
-            try:
-                runtime.stop()
-            except Exception:  # noqa: BLE001
                 pass
 
 def models_url(profile: dict) -> str:
@@ -1940,17 +1939,15 @@ def fetch_models(profile: dict) -> list[str]:
         return values
 
 
-def probe_profile(settings, profile: dict, api_key: str = "") -> str:
-    """Test an unsaved form draft without creating or changing a stored profile."""
+def probe_profile(settings, profile: dict, api_key: str = "", *, automatic: bool = False) -> str:
+    """Test a connection through the normal local protocol pipeline."""
     test_profile = dict(profile)
     test_profile["id"] = str(test_profile.get("id") or "")
     test_profile["api_key"] = api_key or test_profile.get("api_key", "")
-    # 只借本机回环网关跑一次探活：不启动遥测运行时，也不改共享的 settings 对象。
-    # load_activity=False：探活的开销与 usage 日志体量彻底解耦。
-    gateway = Gateway(settings, with_telemetry=False, load_activity=False)
-    gateway.start(0)
+    gateway = Gateway(settings, with_telemetry=False, load_activity=False, record_activity=not automatic)
     gateway.selected_override = test_profile
     try:
+        gateway.start(0)
         url = f"http://127.0.0.1:{gateway.port}/v1/responses"
         headers = {"Authorization": "Bearer " + settings.local_token()}
         body = {
@@ -1974,8 +1971,7 @@ def probe_profile(settings, profile: dict, api_key: str = "") -> str:
             raise ProtocolFailure("供应商已响应，但模型没有返回文本。", 502, "empty_probe")
         return "连接成功 · " + "".join(texts)[:80]
     finally:
-        gateway.selected_override = None
-        gateway.stop()
+        gateway.close()
 
 
 Router = Gateway

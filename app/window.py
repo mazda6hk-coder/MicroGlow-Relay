@@ -376,6 +376,8 @@ class Shell(QWidget):
     def _build_pages(self) -> None:
         old_logs, old_models, old_settings = (self.pages.get(k) for k in ("logs", "models", "settings"))
         tab = old_logs.tabs.value() if old_logs is not None else "usage"
+        log_range = (old_logs.query_date.date(), old_logs.query_end.date()) if old_logs is not None else None
+        period = old_logs.period.value() if old_logs is not None else ""
         selected_trip = getattr(old_logs, "_selected_trip", "")
         selected_model = getattr(old_models, "selected_model", "")
         version_state = (getattr(old_settings, "_version_status", "initial"), getattr(old_settings, "_version_latest", ""))
@@ -422,8 +424,12 @@ class Shell(QWidget):
         dashboard.hero.claude_switch = connection.claude_switch
         self.title_bar.connection_host.hide()
         # 任务书 2：不使用投影——Card 自身已不再挂投影，这里无须再逐个抵消。
-        self.pages["logs"]._selected_trip = selected_trip
-        self.pages["logs"].show_tab(tab)
+        logs = self.pages["logs"]
+        logs._selected_trip = selected_trip
+        if log_range is not None:
+            logs.period.setValue(period)
+            logs._sync_range(*log_range)
+        logs.show_tab(tab)
         if selected_model:
             self.pages["models"].selected_model = selected_model
             self.pages["models"].rebuild()

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import httpx
 from test_ui3 import UiTestCase, sample
 from app import theme
+from app.final_views import LOG_EVENT_ROLE, LOG_REQUEST_FIELDS_ROLE
 from app.i18n import set_language
 from storage import ROUTER_MODEL
 
@@ -37,8 +38,7 @@ class Polish006Tests(UiTestCase):
                 frames.append(control.grab().toImage())
             self.assertNotEqual(frames[0], frames[1])
             self.assertNotEqual(frames[1], frames[2])
-            # 0.9 Hero：三开关并排，普通滑块 46×26（不再用 80px 电源按钮）。
-            self.assertEqual(control.size().width(), 46)
+            self.assertEqual(control.size(), dashboard.hero.power_area.size())
         control.blockSignals(False)
         logs = self.shell.pages["logs"]
         logs.list_widget.clear()
@@ -50,10 +50,13 @@ class Polish006Tests(UiTestCase):
             logs._add_row(self.gateway.recent_events()[-1], theme.current)
             self.gateway.log_request_result(400, 2.1, {})
             logs._add_row(self.gateway.recent_events()[-1], theme.current)
-            # UI 收口：实时日志改紧凑单行（验收 6）；Token 按原数值显示（千分位）。
-            self.assertIn("1,440", logs.list_widget.item(0).text())
-            self.assertIn("5.5", logs.list_widget.item(0).text())
-            self.assertIn("未知" if language == "zh-CN" else "Unknown", logs.list_widget.item(1).text())
+            success, failure = (logs.list_widget.item(i) for i in range(2))
+            self.assertEqual(success.data(LOG_EVENT_ROLE)["request_result"]["tokens"], 1440)
+            self.assertIsNone(failure.data(LOG_EVENT_ROLE)["request_result"]["tokens"])
+            self.assertEqual(success.data(LOG_REQUEST_FIELDS_ROLE)[2:],
+                             ("成功", "5.5 秒") if language == "zh-CN" else ("Success", "5.5 s"))
+            self.assertEqual(failure.data(LOG_REQUEST_FIELDS_ROLE)[2],
+                             "失败 400" if language == "zh-CN" else "Failed 400")
         set_language("zh-CN")
 
     def test_loopback_success_failure_and_missing_usage(self):
@@ -97,12 +100,11 @@ class Polish006Tests(UiTestCase):
                 self.assertEqual(len(results), 1)
                 self.assertEqual(results[0]["request_result"]["tokens"], tokens)
                 self.assertEqual(results[0]["request_result"]["ok"], status == 200)
-                # 缓存命中轮次把 cached/reasoning 两个计数并进了 request_result，
-                # 0.5 起还带上实际路由到的模型名；这里断言的是完整字段集，
-                # 多一个字段就说明有人往实时通道里塞了新东西。
                 self.assertEqual(set(results[0]["request_result"]),
-                                 {"ok", "elapsed", "tokens", "cached", "reasoning", "model"})
+                                 {"ok", "elapsed", "tokens", "cached", "reasoning", "model",
+                                  "provider", "status", "mitigated"})
                 self.assertEqual(results[0]["request_result"]["model"], "demo-model")
+                self.assertEqual(results[0]["request_result"]["provider"], sample()["provider_name"])
                 self.assertFalse(any("已路由至" in event["message"] for event in events))
                 for private in ("PRIVATE_PROMPT_SENTINEL", "PRIVATE_RESPONSE_SENTINEL", "synthetic-secret"):
                     self.assertNotIn(private, str(events))

@@ -40,7 +40,20 @@ def parse_args(argv=None):
 def _single_instance_guard(data_directory: Path):
     """Returns a mutex handle when this is the only instance, otherwise ``None``."""
     if os.name != "nt":
-        return None
+        import fcntl
+
+        data_directory.mkdir(parents=True, exist_ok=True)
+        identity = hashlib.sha256(str(data_directory).encode("utf-8")).hexdigest()[:24]
+        lock = (data_directory / f".relay-ui-{identity}.lock").open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            return None
+        except OSError:
+            lock.close()
+            raise
+        return lock
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -54,6 +67,14 @@ def _single_instance_guard(data_directory: Path):
             kernel32.CloseHandle(handle)
         return None
     return handle
+
+
+def _report_settings_recovery(settings, report):
+    count = settings.quarantined_profile_count
+    if count:
+        report(trf('已隔离 {0} 条无效模型配置。隔离位置为配置文件中的 quarantined_profiles。', count))
+    if settings.needs_migration_save:
+        report(trf('配置修复暂未保存，原文件仍在。请检查数据目录写入权限。'))
 
 
 def run(argv=None) -> int:
@@ -83,6 +104,8 @@ def run(argv=None) -> int:
 
         if args.headless:
             gateway.start(args.port)
+            if sys.stderr:
+                _report_settings_recovery(settings, lambda message: print(message, file=sys.stderr))
             if sys.stdout:
                 print(json.dumps({"status": "ready", "port": gateway.port, "version": VERSION},
                                  ensure_ascii=False), flush=True)
@@ -108,6 +131,7 @@ def run(argv=None) -> int:
         app.setWindowIcon(icons.brand_status_icon())
 
         bridge.log("success", trf('{0} 已启动', APP_NAME))
+        _report_settings_recovery(settings, lambda message: bridge.log("warning", message))
 
         shell = Shell(bridge)
         from .update_controller import UpdateController
@@ -149,7 +173,9 @@ def run(argv=None) -> int:
                 gateway.stop()
             except Exception:  # noqa: BLE001 - shutdown must never block
                 pass
-        if mutex and os.name == "nt":
+        if os.name != "nt":
+            mutex.close()
+        elif mutex:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel32.CloseHandle(mutex)

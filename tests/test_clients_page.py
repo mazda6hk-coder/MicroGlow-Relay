@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+from PySide6.QtTest import QSignalSpy
+
 from app.i18n import tr
 from app.views import PAGES
 from codex_config import STATUS_ACTIVE, STATUS_NONE
@@ -35,6 +37,18 @@ class ClientsPageTests(UiTestCase):
         self.assertEqual(page.status_title.text(), tr("让 Codex 使用 Relay"))
         self.assertEqual(page.claude_title.text(), tr("让 Claude Code 使用 Relay"))
         self.assertIsNot(page.connection_switch, page.claude_switch)
+
+    def test_hero_refresh_keeps_both_client_sliders_in_sync(self):
+        hero = self.shell.pages["dashboard"].hero
+        switches = (hero.codex_switch, hero.claude_switch)
+        changes = [QSignalSpy(switch.toggled) for switch in switches]
+        for states in ((True, False), (False, True), (True, True), (False, False)):
+            with self.subTest(states=states):
+                hero.refresh(True, "127.0.0.1:4141", "", *states)
+                for switch, checked in zip(switches, states):
+                    self.assertEqual(switch.isChecked(), checked)
+                    self.assertEqual(switch.get_knob(), float(checked))
+        self.assertEqual([signal.count() for signal in changes], [0, 0])
 
     def test_access_panels_start_unmarked(self):
         page = self.shell.pages["codex"]

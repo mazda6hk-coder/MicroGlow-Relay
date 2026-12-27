@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from records import ActivityLog, calendar_period
+from records import ActivityLog, _tail_hash, calendar_period
 
 
 class LogStatisticsTests(unittest.TestCase):
@@ -63,6 +63,33 @@ class LogStatisticsTests(unittest.TestCase):
         self.assertEqual(calendar_period("week", date(2027, 1, 1)),
                          (date(2026, 12, 28), date(2027, 1, 4)))
 
+    def test_mitigation_history_matches_range_total_across_archives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = ActivityLog(root)
+            archive = root / "microglow-relay-usage-20260901-000000.jsonl"
+            def row(day, **fields):
+                return dict(timestamp=datetime(2026, 9, day, 12).timestamp(), **fields)
+
+            for path, rows in (
+                (archive, [row(1, ok=True, mitigated="timeout", model="legacy"),
+                           row(2, ok=False, switched_channel=True, model="failed")]),
+                (log.path, [row(2, ok=True, mitigated="unavailable", model="same-model",
+                               failed_provider="原供应商", provider="备用供应商", switched_channel=True),
+                            row(3, ok=True, mitigated="rate_limit", model="outside")]),
+            ):
+                path.write_text("".join(json.dumps(record) + "\n" for record in rows), encoding="utf-8")
+            start, end = date(2026, 9, 1), date(2026, 9, 2)
+            total, details = log.mitigation_history(end, start)
+            self.assertEqual(total, log.range_summary(start, end)["mitigated"])
+            self.assertEqual([item["model"] for item in details], ["same-model", "legacy"])
+            self.assertEqual(details[0]["failed_provider"], "原供应商")
+            self.assertIsNone(details[1]["failed_provider"])
+            archive.unlink()
+            total, details = log.mitigation_history(start, end)
+            self.assertEqual(total, 2)
+            self.assertEqual([item["model"] for item in details], ["same-model"])
+
     def test_empty_history(self):
         with tempfile.TemporaryDirectory() as directory:
             stats = ActivityLog(Path(directory)).period_summary("year", date(2026, 10, 4))
@@ -82,3 +109,40 @@ class LogStatisticsTests(unittest.TestCase):
             self.assertEqual(stats["errors"], dict(authentication=2, rate_limit=1, timeout=2,
                                                    unavailable=2, invalid_request=2, other=2))
             self.assertEqual(sum(stats["errors"].values()), stats["failures"])
+
+    def test_bad_channel_details_preserve_totals_errors_and_other_history(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            timestamp = datetime.now().timestamp()
+            sample = dict(timestamp=timestamp, profile_id="test", input_tokens=10, output_tokens=2)
+            rows = [dict(sample, channel_index="bad-index", elapsed=1, status=503, ok=False),
+                    dict(sample, channel_index=1, elapsed="bad-elapsed", status=200, ok=True),
+                    dict(sample, channel_index=1, elapsed=2, status=200, ok=True)]
+            log = ActivityLog(root)
+            log.path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+            log = ActivityLog(root)
+            stats = log.period_summary("day", date.today())
+            self.assertEqual((stats["requests"], stats["tokens"], stats["success"]), (3, 36, 2))
+            self.assertEqual(stats["errors"]["unavailable"], 1)
+            self.assertEqual(log.daily_details(date.today())["channels"],
+                             {("test", 1): {"requests": 1, "elapsed": 2.0}})
+            self.assertEqual(log.today()["average"], 2.0)
+
+    def test_append_keeps_the_log_index_anchor_valid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = ActivityLog(root)
+            day = date.today()
+            profile = {"id": "sample", "model": "测试模型"}
+            log.add(profile=profile, elapsed=0.1, status=200, input_tokens=12)
+            log.period_summary("day", day)
+            log.add(profile=profile, elapsed=0.2, status=200, output_tokens=7, message="测试" * 30)
+            entry = log.index["files"][log.path.name]
+            self.assertEqual(entry["offset"], log.path.stat().st_size)
+            self.assertEqual(entry["tail"], _tail_hash(log.path, entry["offset"]))
+            with log.path.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(dict(timestamp=datetime.now().timestamp(), ok=True,
+                                           status=200, output_tokens=3)) + "\n")
+            summary = log.period_summary("day", day)
+            self.assertEqual((summary["requests"], summary["tokens"]), (3, 22))

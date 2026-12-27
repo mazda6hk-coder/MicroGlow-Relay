@@ -23,6 +23,7 @@ for path in (str(ROOT), str(ROOT / "src")):
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["CODEX_HOME"] = str(Path(tempfile.gettempdir()) / "microglow-relay-ui-codex")
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from codex_config import PROVIDER_ID, STATUS_ACTIVE, STATUS_DRIFTED, STATUS_NONE  # noqa: E402
@@ -128,36 +129,36 @@ class ThemeTests(UiTestCase):
 class ShellTests(UiTestCase):
     def test_log_analysis_layout_and_metric_switch(self):
         page = self.shell.pages["logs"]
-        # UI 收口：四列等宽，与上方四张指标卡对齐（验收 6）。
-        self.assertEqual(tuple(page.analysis_layout.columnStretch(i) for i in range(4)),
-                         (4, 4, 4, 4))
-        self.assertEqual(page.analysis_layout.getItemPosition(page.analysis_layout.indexOf(page.requests_tile)), (0, 0, 1, 1))
-        self.assertEqual(
-            page.analysis_layout.getItemPosition(
-                page.analysis_layout.indexOf(page.log_card)), (1, 2, 3, 2))
+        tiles = (page.tokens_tile, page.requests_tile, page.success_tile, page.mitigation_tile)
+        self.assertEqual(tuple(page.metric_tiles), tiles)
+        headings = [next(child.text() for child in tile.children() if isinstance(child, QLabel)) for tile in tiles]
+        self.assertEqual(headings, ["Token 消耗", "请求次数", "成功率", "已为您化解波动"])
+        self.assertGreater(page.tokens_tile.width(), page.requests_tile.width())
+        self.assertGreater(page.mitigation_tile.width(), page.requests_tile.width())
+        self.assertEqual([right.x() - left.geometry().right() - 1
+                          for left, right in zip(tiles, tiles[1:])], [16, 16, 16])
+        self.assertEqual(page.tokens_tile.x(), page.log_card.x())
+        self.assertEqual(page.requests_tile.geometry().right(), page.log_card.geometry().right())
+        self.assertEqual(page.success_tile.x(), page.share_card.x())
+        self.assertEqual(tiles[-1].geometry().right(), page.share_card.geometry().right())
+        self.assertEqual(page.share_card.x(), page.error_card.x())
+        self.assertEqual(page.log_card.geometry().bottom(), page.error_card.geometry().bottom())
         models = {f"model-{i}": dict(requests=i + 1, tokens=(i + 1) * 100) for i in range(12)}
-        page.share_chart.set_data(models)
-        page.volume_chart.set_data(models)
-        # 验收 5：最多 6 个模型各色互异，其余并入「其他」。
-        self.assertEqual(len(page.share_chart.models), 7)
-        self.assertEqual(sum(row[1] for row in page.share_chart.models), 78)
-        self.assertEqual(sum(row[2] for row in page.share_chart.models), 7800)
-        page.metric_selector.buttons["tokens"].click()
-        self.assertEqual(page.volume_chart.value_metric, "tokens")
-        for chart in (page.share_chart, page.volume_chart, page.error_chart):
-            chart.resize(400, 240)
-            self.assertFalse(chart.grab().isNull())
-        page.refresh()
-        for tile in (page.requests_tile, page.tokens_tile, page.success_tile):
-            self.assertEqual(tile.footnote.text(), "")
-            self.assertTrue(tile.footnote.isHidden())
+        stats = dict(requests=78, success=75, tokens=7800, mitigated=2, mitigated_by={"timeout": 2}, models=models)
+        with patch.object(self.gateway.activity, "range_summary", return_value=stats):
+            page.refresh()
+            page.metric_selector.buttons["tokens"].click()
+        self.assertEqual([tile.value_label.text() for tile in tiles], ["7,800", "78", "96.15%", "2"])
+        self.assertEqual(page.share_chart.metric_key, "tokens")
+        self.assertEqual(page.share_chart.models, models)
+        self.assertIn("超时 2", page.mitigation_tile.footnote.text())
 
     def test_log_period_statistics_are_independent_of_display_filter_and_clear(self):
         from PySide6.QtCore import QDate
         from datetime import date
         page = self.shell.pages["logs"]
         self.assertEqual(next(label for key, label, _ in PAGES if key == "logs"), "日志")
-        stats = dict(requests=4, success=3, failures=1, tokens=1234,
+        stats = dict(requests=4, success=3, failures=1, tokens=1234, mitigated=1,
                      start=date(2026, 10, 1), end=date(2026, 12, 31))
         with patch.object(self.gateway.activity, "range_summary", return_value=stats) as query:
             page.period.setValue("quarter")
@@ -168,10 +169,60 @@ class ShellTests(UiTestCase):
             query.assert_any_call(date(2026, 10, 1), date(2026, 12, 31))
             self.assertIn("4", [label.text() for label in page.requests_tile.findChildren(QLabel)])
             self.assertIn("1,234", [label.text() for label in page.tokens_tile.findChildren(QLabel)])
-            self.assertIn("75.00%", [label.text() for label in page.success_tile.findChildren(QLabel)])
+            self.assertEqual(page.success_tile.value_label.text(), "75.00%")
+            self.assertEqual(page.mitigation_tile.value_label.text(), "1")
             page._apply_filter("error")
             page.clear_logs()
-            self.assertIn("75.00%", [label.text() for label in page.success_tile.findChildren(QLabel)])
+            self.assertEqual(page.success_tile.value_label.text(), "75.00%")
+            self.assertEqual(page.mitigation_tile.value_label.text(), "1")
+        with patch.object(self.gateway.activity, "range_summary", return_value={}):
+            page.refresh()
+        self.assertEqual(page.success_tile.value_label.text(), "—")
+
+    def test_mitigation_count_opens_all_saved_records_in_the_selected_range(self):
+        import json
+        from datetime import datetime
+        from PySide6.QtCore import QDate
+        from PySide6.QtTest import QTest
+
+        day = QDate(2026, 10, 4)
+        rows = [
+            dict(timestamp=datetime(2026, 10, 4, 9).timestamp(), model="legacy", ok=True,
+                 provider="供应商乙", mitigated="timeout", elapsed=1.2),
+            dict(timestamp=datetime(2026, 10, 4, 10).timestamp(), model="same-model", ok=True,
+                 failed_provider="供应商甲", provider="供应商乙", mitigated="unavailable",
+                 switched_channel=True, elapsed=2.3),
+            dict(timestamp=datetime(2026, 10, 5, 11).timestamp(), model="outside", ok=True,
+                 mitigated="rate_limit"),
+        ]
+        path = self.gateway.activity.path
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.shell.navigate("logs")
+        page = self.shell.pages["logs"]
+        page._sync_range(day, day)
+        self.assertEqual(page.mitigation_tile.value_label.text(), "2")
+        page.clear_logs()
+        page.mitigation_tile.value_label.click()
+        self.assertEqual(page.tabs.value(), "mitigations")
+        self.assertEqual(page.query_date.date(), day)
+        model = page.mitigation_table.model()
+        for _ in range(100):
+            if model.rowCount() == 2:
+                break
+            QTest.qWait(20)
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(page.mitigation_heading.text(), "已为您化解 2 次波动")
+        self.assertEqual([model.index(0, i).data() for i in (1, 3, 4, 5)],
+                         ["same-model", "供应商甲", "供应商乙", "切换渠道"])
+        self.assertEqual(model.index(1, 3).data(), "—")
+
+        page.query_end.setDate(day.addDays(1))
+        for _ in range(100):
+            if model.rowCount() == 3:
+                break
+            QTest.qWait(20)
+        self.assertEqual(model.rowCount(), 3)
+        self.assertEqual(model.index(0, 1).data(), "outside")
 
     def test_titlebar_controls_use_centered_styles_without_menu_arrow(self):
         bar = self.shell.title_bar
@@ -403,6 +454,45 @@ class ShellTests(UiTestCase):
             columns = activity.layout().itemAt(0).geometry()
             records = dashboard.activity_list.geometry()
             self.assertLessEqual(records.top() - columns.bottom(), 16)
+
+    def test_recent_requests_show_the_routed_supplier_with_room_for_long_names(self):
+        dashboard = self.shell.pages["dashboard"]
+        model = "very-long-model-name-that-needs-room-in-the-request-list"
+        provider = "这是一个用于验证最近请求列表省略和悬停展开的供应商名称"
+        rows = [
+            dict(time="2026-12-27 19:35:57", client="responses", model=model,
+                 provider=provider, elapsed=7.07, ok=True, mitigated="timeout"),
+            dict(time="2026-12-27 19:35:50", client="anthropic", model="demo-model",
+                 elapsed=7.72, ok=False, status=503),
+        ]
+        with patch.object(self.bridge, "recent_activity", return_value=rows):
+            dashboard.refresh()
+        activity = dashboard.activity_list
+
+        def cells(index):
+            return [child for child in activity.itemWidget(activity.item(index)).children()
+                    if isinstance(child, QLabel)]
+
+        first, second = cells(0), cells(1)
+        self.assertEqual(first[1].text(), "Codex")
+        self.assertEqual(second[1].text(), "Claude Code")
+        self.assertEqual(second[3].text(), "—")
+        for cell, full_name in ((first[2], model), (first[3], provider)):
+            self.assertTrue(cell.text().endswith("…"))
+            self.assertEqual(cell.toolTip(), full_name)
+        for earlier, later in zip(first[:4], first[1:5]):
+            self.assertLess(earlier.geometry().right(), later.geometry().left())
+        self.assertEqual(first[4].text(), "7.07 秒")
+        self.assertEqual(first[5].text(), "重试后成功")
+        self.assertEqual(second[5].text(), "失败 503")
+        headings = {child.text(): child for child in dashboard.activity_panel.children()
+                    if isinstance(child, QLabel)}
+        self.assertLess(headings["模型"].x(), headings["供应商"].x())
+        self.assertLess(headings["供应商"].x(), headings["耗时"].x())
+        self.assertTrue(headings["状态"].alignment() & Qt.AlignRight)
+        for status in (first[5], second[5]):
+            self.assertTrue(status.alignment() & Qt.AlignRight)
+            self.assertEqual(status.geometry().right(), headings["状态"].geometry().right() - activity.x())
 
     def test_reference_dashboard_uses_safe_real_data_and_empty_states(self):
         dashboard = self.shell.pages["dashboard"]

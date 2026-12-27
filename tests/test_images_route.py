@@ -128,8 +128,17 @@ class ImagesRouteTests(unittest.TestCase):
         self.assertEqual(saved["protocol"], "images")
 
     def test_text_profile_host_is_reused_for_images(self):
-        self.settings.upsert(
+        saved = self.settings.upsert(
             text_profile(base_url=self.supplier.root + "/v1/responses"), "sk-text")
+        logged = threading.Event()
+        results = []
+
+        def collect(event):
+            if "request_result" in event:
+                results.append(event["request_result"])
+                logged.set()
+
+        self.gateway.subscribe(collect)
         response = httpx.post(
             self.url, headers=self.headers,
             json={"prompt": "ink wash", "model": "gpt-image-1"}, timeout=20)
@@ -138,6 +147,9 @@ class ImagesRouteTests(unittest.TestCase):
         self.assertEqual(path, "/v1/images/generations")
         # 复用主机时必须保留调用方指定的图像模型名。
         self.assertEqual(body["model"], "gpt-image-1")
+        self.assertTrue(logged.wait(2))
+        self.assertEqual(results[0]["model"], "gpt-image-1")
+        self.assertEqual(results[0]["provider"], saved["provider_name"])
 
     def test_explicit_images_profile_wins_over_request_model_name(self):
         """调用方常带自己的模型名；显式图像配置必须优先，否则会打到错模型。"""

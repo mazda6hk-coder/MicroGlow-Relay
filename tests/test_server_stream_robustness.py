@@ -10,7 +10,9 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -23,7 +25,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import httpx  # noqa: E402
 
-from server import Gateway  # noqa: E402
+from adapters import ProtocolFailure, read_sse  # noqa: E402
+from server import Gateway, _prefetch_first_event  # noqa: E402
 from storage import ROUTER_MODEL, Settings  # noqa: E402
 
 CREATED = ('event: response.created\ndata: {"type":"response.created",'
@@ -46,6 +49,7 @@ class Upstream(BaseHTTPRequestHandler):
             "typeless_error": 'data: {"error":{"message":"PROVIDER-SENTENCE-7"}}\n\n',
             "heartbeat": "data: {}\n\n" + CREATED + COMPLETED,
             "nested_error": 'data: {"type":"error","error":{"message":"NESTED-SENTENCE-8"}}\n\n',
+            "bare_json": '{\n  "type":"response.completed",\n  "response":{"id":"r","status":"completed","output":[]}\n}\n',
         }.get(Upstream.scenario, CREATED + COMPLETED)
         body = script.encode("utf-8")
         self.send_response(200)
@@ -53,6 +57,28 @@ class Upstream(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+class StreamBufferTests(unittest.TestCase):
+    def test_prefetch_keeps_only_first_events_payload(self):
+        lines = iter([": ping", "", "id: first", "event: delta", "data: {\"x\":", ": ping",
+                      "data: 1}", "", "data: [DONE]", ""])
+        first = _prefetch_first_event(lines)
+        self.assertEqual(first, ['data: {"x":', "data: 1}", ""])
+        self.assertEqual(list(read_sse(first + list(lines))), [{"x": 1}, "[DONE]"])
+
+    def test_response_buffer_limit_counts_only_payload_for_each_event(self):
+        heartbeats = [": " + ("x" * 1_000)] * 20
+        events = ['data: {"x": 1}', "", *heartbeats, 'data: {"x": 2}', ""]
+        with patch("adapters.MAX_SSE_EVENT_CHARS", 32):
+            self.assertEqual(list(read_sse(events)), [{"x": 1}, {"x": 2}])
+            with self.assertRaises(ProtocolFailure) as large_json:
+                list(read_sse(['{"x":"' + ("x" * 64) + '"}']))
+            self.assertEqual(large_json.exception.code, "upstream_event_too_large")
+        with patch("server.MAX_SSE_EVENT_CHARS", 32):
+            with self.assertRaises(ProtocolFailure) as large_event:
+                _prefetch_first_event(iter([*heartbeats, "data: " + ("x" * 64), ""]))
+            self.assertEqual(large_event.exception.code, "upstream_event_too_large")
 
 
 class StreamRobustnessTests(unittest.TestCase):
@@ -108,6 +134,12 @@ class StreamRobustnessTests(unittest.TestCase):
         self.assertIn("response.completed", response.text)
         self.assertNotIn("response.failed", response.text)
 
+    def test_multiline_bare_json_survives_gateway_prefetch(self):
+        Upstream.scenario = "bare_json"
+        response = self._post(stream=False)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "completed")
+
     def test_nested_error_event_keeps_the_provider_sentence(self):
         Upstream.scenario = "nested_error"
         response = self._post()
@@ -121,7 +153,12 @@ class StreamRobustnessTests(unittest.TestCase):
                               timeout=15, trust_env=False)
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.json()["error"]["code"], "model_not_found")
+        # HTTP 响应返回后，请求线程才完成用量写入。
+        deadline = time.monotonic() + 2
         rows = self.gateway.activity.recent(5)
+        while not rows and time.monotonic() < deadline:
+            time.sleep(0.005)
+            rows = self.gateway.activity.recent(5)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], 404)
         self.assertTrue(rows[0]["message"].startswith("invalid_request："))

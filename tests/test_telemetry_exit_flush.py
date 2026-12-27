@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Zhengzhou Weiguang Intelligent Technology Center
 # SPDX-License-Identifier: Apache-2.0
-"""退出上传预算：积压批次不得传到一半被进程退出掐断（MG-TELEMETRY-EXIT-FLUSH-001）。"""
+"""Bounded telemetry shutdown and durable retries of unfinished batches."""
 from __future__ import annotations
 
 import json
@@ -10,20 +10,21 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from server import Gateway, TELEMETRY_EXIT_JOIN_SECONDS  # noqa: E402
+from server import Gateway  # noqa: E402
 from storage import Settings  # noqa: E402
 from telemetry import HttpTelemetryUploadClient, UploadResponse  # noqa: E402
 from telemetry.consent import CONSENT_VERSION_V2  # noqa: E402
 from telemetry.runtime import (  # noqa: E402
     TELEMETRY_EXIT_UPLOAD_SECONDS,
-    TELEMETRY_MIN_UPLOAD_SECONDS,
     TelemetryRuntime,
 )
+from telemetry.store import TelemetryDatabase  # noqa: E402
 
 
 class _FakeResponse:
@@ -75,8 +76,9 @@ def _seed_pending(runtime: TelemetryRuntime, count: int) -> list[str]:
         payload = {"schema_version": 2, "batch_id": batch_id,
                    "aggregated_rows": [{"provider": "openai"}]}
         with runtime.database.connect() as connection:
-            connection.execute("INSERT INTO batches VALUES (?, 'pending', ?, 'now', 'now')",
-                               (batch_id, json.dumps(payload)))
+            created = f"2026-01-01T00:00:{index:02d}+00:00"
+            connection.execute("INSERT INTO batches VALUES (?, 'pending', ?, ?, ?)",
+                               (batch_id, json.dumps(payload), created, created))
         batch_ids.append(batch_id)
     return batch_ids
 
@@ -84,19 +86,16 @@ def _seed_pending(runtime: TelemetryRuntime, count: int) -> list[str]:
 class ExitBudgetTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="relay-exit-flush-")
+        self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name)
 
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def test_exit_budget_covers_a_real_backlog_of_slow_batches(self):
-        # 单批公网实测 1.3~2.5 秒，预算必须明显大于旧的 3 秒窗口。
-        self.assertGreaterEqual(TELEMETRY_EXIT_UPLOAD_SECONDS, 15.0)
-        self.assertLessEqual(TELEMETRY_MIN_UPLOAD_SECONDS, 3.0)
-        self.assertGreater(TELEMETRY_EXIT_UPLOAD_SECONDS, TELEMETRY_MIN_UPLOAD_SECONDS)
+    def runtime(self):
+        runtime = TelemetryRuntime(self.path, "5.0")
+        self.addCleanup(runtime.stop)
+        return runtime
 
     def test_upload_deadline_stops_before_starting_unaffordable_batches(self):
-        runtime = TelemetryRuntime(self.path, "5.0")
+        runtime = self.runtime()
         _seed_pending(runtime, 5)
         client = _SlowClient(delay=1.0)
         runtime.uploader = client
@@ -112,7 +111,7 @@ class ExitBudgetTests(unittest.TestCase):
                              "退出时没轮到的批次不得停在 uploading")
 
     def test_exhausted_budget_never_starts_a_batch(self):
-        runtime = TelemetryRuntime(self.path, "5.0")
+        runtime = self.runtime()
         _seed_pending(runtime, 2)
         client = _SlowClient()
         runtime.uploader = client
@@ -122,7 +121,7 @@ class ExitBudgetTests(unittest.TestCase):
         self.assertEqual(len(runtime.batches.list_retryable()), 2)
 
     def test_remaining_budget_is_handed_to_budget_aware_transports(self):
-        runtime = TelemetryRuntime(self.path, "5.0")
+        runtime = self.runtime()
         _seed_pending(runtime, 1)
         client = _BudgetAwareClient()
         runtime.uploader = client
@@ -134,13 +133,41 @@ class ExitBudgetTests(unittest.TestCase):
         self.assertLessEqual(client.timeouts[0], 6.0)
 
     def test_legacy_uploader_without_timeout_parameter_still_works(self):
-        runtime = TelemetryRuntime(self.path, "5.0")
+        runtime = self.runtime()
         _seed_pending(runtime, 1)
         client = _SlowClient()
         runtime.uploader = client
 
         self.assertEqual(runtime.flush(timeout=6.0), 1)
         self.assertEqual(len(client.called), 1)
+
+    def test_full_queue_drains_and_rejects_requests_after_stop(self):
+        with patch("telemetry.runtime.TELEMETRY_QUEUE_CAPACITY", 2):
+            runtime = self.runtime()
+        runtime.set_consent(True)
+        entered, release = threading.Event(), threading.Event()
+        processed = []
+
+        def aggregate(**event):
+            entered.set()
+            release.wait(5)
+            processed.append(event["model"])
+
+        runtime.aggregator.record_request = aggregate
+        try:
+            for index in range(3):
+                self.assertTrue(runtime.record_request(provider="custom", status=200,
+                                                       elapsed_seconds=1, model=str(index)))
+                if index == 0:
+                    self.assertTrue(entered.wait(2))
+            self.assertFalse(runtime.record_request(provider="custom", status=200, elapsed_seconds=1))
+            runtime.stop(timeout=0)
+            self.assertFalse(runtime.record_request(provider="custom", status=200, elapsed_seconds=1))
+        finally:
+            release.set()
+        runtime.stop(timeout=2)
+        self.assertEqual(processed, ["0", "1", "2"])
+        self.assertFalse(runtime._worker.is_alive())
 
 
 class ExitThreadTests(unittest.TestCase):
@@ -151,60 +178,68 @@ class ExitThreadTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_exit_upload_runs_on_a_non_daemon_thread(self):
-        gateway = Gateway(Settings(self.path))
-        seen = {}
-
-        class _Runtime:
-            def flush(self):
-                seen["thread"] = threading.current_thread()
-
-        gateway.telemetry = _Runtime()
-        gateway.shutdown()
-
-        self.assertIn("thread", seen)
-        self.assertFalse(seen["thread"].daemon,
-                         "守护线程会在解释器退出时被掐断，批次只能传一半")
-        self.assertEqual(seen["thread"].name, "microglow-telemetry-exit-upload")
-
-    def test_exit_returns_quickly_then_drains_the_whole_backlog(self):
+    def test_exit_drains_local_queue_and_uploads_ready_batches(self):
         gateway = Gateway(Settings(self.path))
         runtime = gateway.telemetry
-        _seed_pending(runtime, 6)
-        # 每批 0.3 秒：六批合计 1.8 秒，仍长于 1.5 秒的同步 join 窗口，
-        # 但远小于 20 秒的退出上传预算。原先的 0.8 秒（合计 4.8 秒）在整机
-        # 满载、测试吞吐下降数倍时会逼近预算上限，制造与产品行为无关的偶发失败。
-        runtime.uploader = _SlowClient(delay=0.3)
+        _seed_pending(runtime, 2)
+        runtime.uploader = _BudgetAwareClient()
+        self.assertTrue(runtime.record_request(provider="custom", model="queued", status=200,
+                                               elapsed_seconds=1, input_tokens=5))
 
-        started = time.monotonic()
         gateway.shutdown()
-        self.assertLess(time.monotonic() - started, 2.0,
-                        "退出不得为了上传把界面卡满整段预算")
-        self.assertLessEqual(TELEMETRY_EXIT_JOIN_SECONDS, 2.0)
+        self.assertEqual(len(runtime.uploader.called), 3)
+        self.assertTrue(all(0 < value <= TELEMETRY_EXIT_UPLOAD_SECONDS
+                            for value in runtime.uploader.timeouts))
+        self.assertEqual(runtime.batches.list_retryable(), [])
+        self.assertFalse(runtime._worker.is_alive())
 
-        # 等待窗口必须包住退出线程的完整预算（20 秒），否则会在产品自己
-        # 的截止时刻附近产生两个时钟的竞态。
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline and runtime.batches.list_retryable():
-            time.sleep(0.1)
-        self.assertEqual(runtime.batches.list_retryable(), [],
-                         "退出线程必须把积压批次跑完，而不是只跑前一两批")
+    def test_stalled_upload_respects_exit_deadline_and_restarts_retryable(self):
+        gateway = Gateway(Settings(self.path))
+        runtime = gateway.telemetry
+        first, second = _seed_pending(runtime, 2)
+        release = threading.Event()
+        uploads = []
+
+        class _StalledClient:
+            def upload(self, payload, timeout=None):
+                uploads.append((threading.current_thread(), payload["batch_id"]))
+                release.wait(5)
+                return UploadResponse(failure_kind="timeout")
+
+        runtime.uploader = _StalledClient()
+        try:
+            with patch("server.TELEMETRY_EXIT_UPLOAD_SECONDS", 0.9), patch(
+                    "telemetry.runtime.TELEMETRY_MIN_UPLOAD_SECONDS", 0.05):
+                started = time.monotonic()
+                gateway.shutdown()
+                self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual([batch for _, batch in uploads], [first])
+            worker, _ = uploads[0]
+            self.assertTrue(worker.daemon)
+            self.assertEqual(runtime.batches.read(first)["state"], "uploading")
+            self.assertEqual(runtime.batches.read(second)["state"], "pending")
+            TelemetryDatabase(self.path)  # Next startup restores interrupted uploads.
+            self.assertEqual(runtime.batches.read(first)["state"], "pending")
+        finally:
+            release.set()
+            for worker, _ in uploads:
+                worker.join(timeout=2)
 
     def test_shutdown_is_still_idempotent_and_silent_on_failure(self):
-        gateway = Gateway(Settings(self.path))
+        gateway = Gateway(Settings(self.path), with_telemetry=False)
         calls = []
 
         class _Runtime:
-            def flush(self):
+            def stop(self, timeout):
+                pass
+
+            def flush(self, timeout):
                 calls.append(1)
                 raise OSError("synthetic failure")
 
         gateway.telemetry = _Runtime()
         gateway.shutdown()
         gateway.shutdown()
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and len(calls) < 1:
-            time.sleep(0.05)
         self.assertEqual(len(calls), 1)
 
 

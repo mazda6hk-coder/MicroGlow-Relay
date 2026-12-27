@@ -208,10 +208,10 @@ class Toggle(QAbstractButton):
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
         self._knob = 1.0 if checked else 0.0
-        self.setChecked(checked)
         self._animation = QPropertyAnimation(self, b"knobOffset", self)
         self._animation.setDuration(140)
         self._animation.setEasingCurve(QEasingCurve.InOutCubic)
+        self.setChecked(checked)
         self.setFixedSize(46, 26)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.toggled.connect(self._animate)
@@ -225,6 +225,13 @@ class Toggle(QAbstractButton):
 
     knobOffset = Property(float, get_knob, set_knob)
 
+    def checkStateSet(self) -> None:  # noqa: N802 - Qt naming
+        super().checkStateSet()
+        # A silent refresh skips the toggled signal that normally moves the knob.
+        if self.signalsBlocked():
+            self._animation.stop()
+            self.set_knob(float(self.isChecked()))
+
     @Slot(bool)
     def _animate(self, checked: bool) -> None:
         self._animation.stop()
@@ -235,16 +242,20 @@ class Toggle(QAbstractButton):
     def sizeHint(self) -> QSize:
         return QSize(46, 26)
 
+    def _track_color(self, palette):
+        return palette.accent if self.isChecked() else palette.border
+
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
         palette = _palette()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         hero_night = bool(self.property("heroSwitch")) and palette.day_night == "night"
-        track = QColor(palette.accent if self.isChecked() else palette.border)
+        track = QColor(self._track_color(palette))
         if hero_night:
             # Keep stopped/disabled client controls visible against the night paper.
-            track = QColor(palette.accent if self.isChecked() else palette.wash)
-            outline = QColor(palette.accent if self.isChecked() else palette.ink2)
+            if not self.isChecked():
+                track = QColor(palette.wash)
+            outline = QColor(track if self.isChecked() else palette.ink2)
             if not self.isEnabled():
                 outline.setAlpha(190)
             painter.setPen(QPen(outline, 1.2))
@@ -297,6 +308,11 @@ class ConnectionSwitch(Toggle):
 
     def sizeHint(self) -> QSize:
         return QSize(80, 80) if self._power_button else QSize(46, 26)
+
+    def _track_color(self, palette):
+        if self.isChecked() and not self._ready:
+            return palette.warning
+        return super()._track_color(palette)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         palette = _palette()

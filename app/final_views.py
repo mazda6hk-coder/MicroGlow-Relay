@@ -13,12 +13,12 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QAbstractTableModel, QDate, QModelIndex, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QAbstractSpinBox, QApplication,
     QComboBox, QDateEdit, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QPushButton,
-    QScrollArea, QSpinBox, QStackedWidget, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+    QScrollArea, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QTableView, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget)
 
 from codex_config import STATUS_ACTIVE, STATUS_DRIFTED
@@ -29,7 +29,7 @@ from . import views as existing
 from .dialogs import ProfileDialog
 from .final_widgets import (CanvasComboBox, CanvasMenu, Countdown, DateBox, ErrorsChart, HourChart, InlineName,
     ResetButton, RingMark, SharesChart, button, card, elapsed_text, label, pill,
-    full_text_tip, segments, series_color, sync_toggle, toggle, token_text)
+    full_text_tip, segments, series_color, sync_toggle, tabular_font, toggle, token_text)
 from .i18n import LANGUAGE_CHOICES, tr
 from .odometer import Odometer
 from .ornaments import SkinArt
@@ -172,9 +172,11 @@ class DashboardPage(existing.DashboardPage):
         self.tile_requests, self.tile_tokens = self.trend_requests, self.trend_tokens
         self.activity_panel = card(self, (546, 532, 764, 274))
         label(self.activity_panel, tr("最近请求"), (22, 14, 200, 30), 17, serif=True, bold=True)
-        self._request_cols = ((0, 104), (112, 122), (242, 202), (504, 93), (621, 99))
-        for (x, width), text in zip(self._request_cols, ("时间", "来路", "模型", "耗时", "状态")):
-            label(self.activity_panel, tr(text), (22 + x, 49, width, 25), 13, muted=True)
+        self._request_cols = ((0, 78), (90, 108), (210, 174), (396, 144), (552, 69), (628, 88))
+        for (x, width), text in zip(self._request_cols, ("时间", "来路", "模型", "供应商", "耗时", "状态")):
+            heading = label(self.activity_panel, tr(text), (22 + x, 49, width, 25), 13, muted=True)
+            if text == "状态":
+                heading.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         line(self.activity_panel, (22, 74, 720, 1))
         self.activity_list = scroll_list(self.activity_panel, (22, 75, 720, 166))
         self.details_panel = self._build_details_panel(); self.details_panel.hide()
@@ -203,7 +205,8 @@ class DashboardPage(existing.DashboardPage):
         self.shell.navigate("logs"); self.shell.pages["logs"].show_tab("trips")
 
     def _open_mitigation_log(self, *_args):
-        self.shell.navigate("logs"); self.shell.pages["logs"].show_tab("usage")
+        self.shell.pages["logs"].show_today_mitigations()
+        self.shell.navigate("logs")
 
     def _reset_trip(self, key):
         reading = self.bridge.trip_stats()[key]
@@ -232,28 +235,45 @@ class DashboardPage(existing.DashboardPage):
         slot["undo_timer"].stop(); slot["undo"].hide(); slot["info"].show(); self.refresh()
 
     def _activity_widget(self, row):
-        w = QWidget(); w.setFixedHeight(33)
-        for index, ((x, width), text) in enumerate(zip(self._request_cols, (
-            (row.get("time") or "—").rsplit(" ", 1)[-1], "Claude Code" if row.get("client") == "anthropic" else "Codex CLI",
-            row.get("model") or "—", tr("{0:.2f} 秒").format(float(row.get("elapsed") or 0)),
-            (tr("重试后成功") if row.get("mitigated") and row.get("ok") else tr("成功") if row.get("ok") else tr("失败 {0}").format(row.get("status", 0)))))):
-            if index == 4:
-                recovered = bool(row.get("mitigated")) and bool(row.get("ok"))
-                ink = theme.current.ink2 if recovered else theme.current.ink if row.get("ok") else theme.current.seal
-                dot_ink = theme.current.ink2 if recovered else theme.current.accent if row.get("ok") else theme.current.seal
-                dot = label(w, "○" if recovered else "●", (x, 0, 12, 33), 10)
-                dot.setStyleSheet(f"font-size: 10px; color: {dot_ink}; background: transparent;")
-                cell = label(w, tr(text), (x + 16, 0, width - 16, 33), 14)
-                cell.setStyleSheet(f"font-size: 14px; color: {ink}; background: transparent;")
-                cell.setWordWrap(True)
-                text_bounds = cell.fontMetrics().boundingRect(cell.rect(), Qt.TextWordWrap, str(text))
-                if text_bounds.height() > cell.height() or text_bounds.width() > cell.width():
-                    cell.setWordWrap(False)
-                    cell.setText(cell.fontMetrics().elidedText(str(text), Qt.ElideRight, cell.width()))
-            else:
-                cell = label(w, str(text), (x, 0, width, 33), 14)
-                if index == 3: cell.setWordWrap(True)
+        w = QWidget()
+        w.setFixedHeight(33)
+        values = (
+            (row.get("time") or "—").rsplit(" ", 1)[-1],
+            "Claude Code" if row.get("client") == "anthropic" else "Codex",
+            str(row.get("model") or "—"),
+            str(row.get("provider") or "—"),
+            f"{float(row.get('elapsed') or 0):.2f} {tr('秒')}",
+        )
+        for (x, width), text in zip(self._request_cols, values):
+            cell = label(w, "", (x, 0, width, 33), 14)
+            cell.setTextFormat(Qt.PlainText)
+            cell.setText(cell.fontMetrics().elidedText(text, Qt.ElideRight, width - 2))
             full_text_tip(cell, text)
+
+        palette = theme.current
+        recovered = bool(row.get("ok") and row.get("mitigated"))
+        if recovered:
+            status, ink, dot_ink, glyph = tr("重试后成功"), palette.ink2, palette.ink2, "○"
+        elif row.get("ok"):
+            status, ink, dot_ink, glyph = tr("成功"), palette.ink, palette.accent, "●"
+        else:
+            status = tr("失败 {0}").format(row.get("status", 0))
+            ink = dot_ink = palette.seal
+            glyph = "●"
+        x, width = self._request_cols[-1]
+        cell = label(w, "", (x, 0, width, 33), 14)
+        cell.setStyleSheet(f"font-size: 14px; color: {ink}; background: transparent;")
+        cell.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        metrics = cell.fontMetrics()
+        available = width - 16
+        display_status = tr("化解") if recovered and metrics.horizontalAdvance(status) > available else status
+        visible = metrics.elidedText(display_status, Qt.ElideRight, available)
+        text_width = metrics.horizontalAdvance(visible) + 2
+        cell.setGeometry(x + width - text_width, 0, text_width, 33)
+        cell.setText(visible)
+        full_text_tip(cell, status)
+        dot = label(w, glyph, (cell.x() - 14, 0, 12, 33), 10)
+        dot.setStyleSheet(f"font-size: 10px; color: {dot_ink}; background: transparent;")
         line(w, (0, 32, 720, 1))
         return w
 
@@ -584,9 +604,14 @@ LOG_DOT_COLOR_ROLE = Qt.UserRole + 5
 LOG_HEIGHT_ROLE = Qt.UserRole + 6
 LOG_PLACEHOLDER_ROLE = Qt.UserRole + 7
 LOG_EVENT_ROLE = Qt.UserRole + 8
+LOG_REQUEST_FIELDS_ROLE = Qt.UserRole + 9
 
+LOG_COLUMNS = (("时间", 12, 65, Qt.AlignLeft), ("模型", 92, 242, Qt.AlignLeft),
+               ("供应商", 350, 170, Qt.AlignLeft), ("状态", 536, 111, Qt.AlignLeft),
+               ("用时", 663, 67, Qt.AlignRight))
 LOG_ROW_HEIGHT = 31
-LOG_CONTENT_WIDTH = 472
+LOG_CONTENT_LEFT = LOG_COLUMNS[1][1]
+LOG_CONTENT_WIDTH = LOG_COLUMNS[-1][1] + LOG_COLUMNS[-1][2] - LOG_CONTENT_LEFT
 LOG_MAX_ROW_HEIGHT = 124
 
 
@@ -602,10 +627,14 @@ class _LogRowDelegate(QStyledItemDelegate):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.time_font = _pixel_font(theme.MONO_FAMILY, 12)
-        self.dot_font = _pixel_font(theme.FONT_FAMILY, 10)
+        palette = theme.current
+        self.separator = QColor(theme._mix(palette.line, palette.surface, .42))
+        self.hover = QColor(theme._mix(palette.wash, palette.surface, .40))
+        self.time_font = tabular_font(_pixel_font(theme.MONO_FAMILY, 12))
         self.content_font = _pixel_font(theme.FONT_FAMILY, 13)
+        self.duration_font = tabular_font(self.content_font)
         self.content_metrics = QFontMetrics(self.content_font)
+        self.duration_metrics = QFontMetrics(self.duration_font)
 
     def sizeHint(self, option, index):  # noqa: N802
         return QSize(0, int(index.data(LOG_HEIGHT_ROLE) or LOG_ROW_HEIGHT))
@@ -615,6 +644,7 @@ class _LogRowDelegate(QStyledItemDelegate):
         rect = option.rect
         painter.save()
         painter.setClipRect(rect)
+        painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         if index.data(LOG_PLACEHOLDER_ROLE):
             painter.setFont(self.content_font)
@@ -625,24 +655,46 @@ class _LogRowDelegate(QStyledItemDelegate):
             return
 
         height = rect.height()
-        painter.setPen(QPen(QColor(palette.line), 1))
-        painter.drawLine(rect.left(), rect.bottom(), rect.right(), rect.bottom())
+        if option.state & QStyle.State_Selected:
+            painter.fillRect(rect, QColor(palette.wash))
+        elif option.state & QStyle.State_MouseOver:
+            painter.fillRect(rect, self.hover)
+        painter.setPen(self.separator)
+        painter.drawLine(rect.left() + LOG_COLUMNS[0][1], rect.bottom(), rect.right() - 12, rect.bottom())
 
+        _, time_x, time_width, _ = LOG_COLUMNS[0]
         painter.setFont(self.time_font)
         painter.setPen(QColor(palette.ink2))
-        painter.drawText(QRect(rect.left(), rect.top(), 66, height),
+        painter.drawText(QRect(rect.left() + time_x, rect.top(), time_width, height),
                          Qt.AlignLeft | Qt.AlignVCenter,
                          str(index.data(LOG_TIME_ROLE) or ""))
 
-        painter.setFont(self.dot_font)
-        painter.setPen(QColor(str(index.data(LOG_DOT_COLOR_ROLE) or palette.ink2)))
-        painter.drawText(QRect(rect.left() + 67, rect.top(), 14, height),
-                         Qt.AlignCenter, str(index.data(LOG_DOT_ROLE) or "·"))
+        request_fields = index.data(LOG_REQUEST_FIELDS_ROLE)
+        dot_x = LOG_COLUMNS[3][1] if request_fields else LOG_CONTENT_LEFT - 15
+        dot_color = QColor(str(index.data(LOG_DOT_COLOR_ROLE) or palette.ink2))
+        outlined = index.data(LOG_DOT_ROLE) == "○"
+        painter.setPen(QPen(dot_color, 1.1) if outlined else Qt.NoPen)
+        painter.setBrush(Qt.NoBrush if outlined else dot_color)
+        painter.drawEllipse(QPointF(rect.left() + dot_x + 5, rect.top() + height / 2), 2.75, 2.75)
+
+        painter.setFont(self.content_font)
+        ink = str(index.data(LOG_INK_ROLE) or palette.ink)
+        if request_fields:
+            for (title, x, width, alignment), text in zip(LOG_COLUMNS[1:], request_fields):
+                inset = 14 if title == "状态" else 0
+                duration = title == "用时"
+                painter.setFont(self.duration_font if duration else self.content_font)
+                metrics = self.duration_metrics if duration else self.content_metrics
+                painter.setPen(QColor(ink if title == "状态" else palette.ink))
+                painter.drawText(QRect(rect.left() + x + inset, rect.top(), width - inset, height),
+                                 alignment | Qt.AlignVCenter,
+                                 metrics.elidedText(text, Qt.ElideRight, width - inset))
+            painter.restore()
+            return
 
         message = str(index.data(LOG_MESSAGE_ROLE) or "")
-        painter.setFont(self.content_font)
-        painter.setPen(QColor(str(index.data(LOG_INK_ROLE) or palette.ink)))
-        content = QRect(rect.left() + 86, rect.top(), LOG_CONTENT_WIDTH, height)
+        painter.setPen(QColor(ink))
+        content = QRect(rect.left() + LOG_CONTENT_LEFT, rect.top(), LOG_CONTENT_WIDTH, height)
         if height > LOG_ROW_HEIGHT:
             painter.drawText(content.adjusted(0, 4, 0, -5),
                              Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap, message)
@@ -653,11 +705,63 @@ class _LogRowDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _MitigationsModel(QAbstractTableModel):
+    HEADERS = ("时间", "模型", "类别", "异常供应商", "接续供应商", "处理方式", "用时")
+    REASONS = {"rate_limit": "频率限制", "timeout": "超时", "unavailable": "服务不可用",
+               "transient_400": "临时故障", "switched_channel": "切换渠道"}
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.rows = []
+
+    def replace(self, rows):
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal:
+            if role == Qt.DisplayRole:
+                return tr(self.HEADERS[section])
+            if role == Qt.TextAlignmentRole:
+                return (Qt.AlignRight if section == 6 else Qt.AlignLeft) | Qt.AlignVCenter
+        return super().headerData(section, orientation, role)
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        column = index.column()
+        if role == Qt.TextAlignmentRole and column == 6:
+            return Qt.AlignRight | Qt.AlignVCenter
+        if role not in (Qt.DisplayRole, Qt.ToolTipRole):
+            return None
+        row = self.rows[index.row()]
+        reason = str(row["mitigated"])
+        source = row.get("failed_provider")
+        if row.get("switched_channel") or reason == "switched_channel":
+            action = tr("切换渠道")
+        else:
+            action = tr("原渠道重试") if source else "—"
+        elapsed = row.get("elapsed")
+        values = (datetime.fromtimestamp(row["timestamp"]).strftime("%Y-%m-%d %H:%M:%S"),
+                  row.get("model") or "—", tr(self.REASONS.get(reason, "其他")),
+                  source or "—", row.get("provider") or "—", action,
+                  f"{float(elapsed):.1f} {tr('秒')}" if elapsed is not None else "—")
+        return values[column]
+
+
 class LogsPage(existing.LogsPage):
     def __init__(self, shell):
         init_page(self, shell); self.logs_title = page_title(self, "日志")
         self.logs_title.setFixedWidth(238)
-        self.tabs = segments(self, [("usage", tr("用量日志")), ("trips", tr("行程记录"))], (290, 28, 330, 30), self.show_tab)
+        self.tabs = segments(self, [("usage", tr("用量日志")), ("trips", tr("行程记录")),
+                                    ("mitigations", tr("波动化解"))], (260, 28, 418, 30), self.show_tab)
         self.query_host = QWidget(self); self.query_host.setGeometry(708, 28, 602, 30)
         self.query_date = self._date(self.query_host, 0)
         label(self.query_host, "—", (106, 0, 24, 30), 13, muted=True)
@@ -667,35 +771,71 @@ class LogsPage(existing.LogsPage):
         self.export_button = button(self.query_host, tr("导出"), (516, 2, 86, 26), self._export_range)
         self.trip_export = button(self, tr("导出 CSV"), (1182, 30, 128, 26), self._export_trips); self.trip_export.hide()
         self.usage_host = QWidget(self); self.usage_host.setGeometry(0, 82, 1340, 724)
+        palette = theme.current
+        edge = theme._mix(palette.line, palette.surface, .30)
+        semantic = theme.semantic(palette)
+        self._success_ink = semantic._ensure(semantic.accent_small(), palette.wash, 4.5)
+        self._failure_ink = semantic._ensure(palette.seal, palette.wash, 4.5)
         self.metric_tiles = []
-        for index, text in enumerate(("请求次数", "Token 消耗", "成功率", "已为你化解波动")):
-            surface = card(self.usage_host, (30 + index * 324, 0, 308, 112))
-            label(surface, tr(text), (22, 12, 264, 25), 13, muted=True)
-            surface.value_label = label(surface, "—", (22, 35, 264, 44), 30)
-            surface.footnote = label(surface, "", (22, 77, 264, 24), 12, muted=True)
-            surface.footnote.setWordWrap(True)
+        x = 30
+        for width, text, size in ((512, "Token 消耗", 30), (272, "请求次数", 27),
+                                  (160, "成功率", 27), (288, "已为您化解波动", 27)):
+            surface = card(self.usage_host, (x, 0, width, 84), border=edge)
+            label(surface, tr(text), (20, 8, width - 40, 21), 13, muted=True)
+            if text == "已为您化解波动":
+                value = QPushButton("—", surface)
+                value.setGeometry(20, 26, width - 40, 34)
+                value.setCursor(Qt.PointingHandCursor)
+                value.clicked.connect(lambda: self.show_tab("mitigations"))
+                value.setStyleSheet(
+                    f"QPushButton {{ text-align: left; color: {semantic.accent_small()};"
+                    f" font-size: {size}px; border: none; padding: 0; background: transparent; }}"
+                    f" QPushButton:hover, QPushButton:focus {{ color: {palette.ink}; }}")
+                font = tabular_font(value.font())
+                font.setUnderline(True)
+                value.setFont(font)
+                value.setToolTip(tr("查看波动化解明细"))
+                value.setAccessibleName(tr("查看波动化解明细"))
+            else:
+                value = label(surface, "—", (20, 26, width - 40, 34), size)
+                value.setFont(tabular_font(value.font()))
+            surface.value_label = value
             self.metric_tiles.append(surface)
-        self.requests_tile, self.tokens_tile, self.success_tile, self.mitigation_tile = self.metric_tiles
-        self.share_card = card(self.usage_host, (30, 128, 660, 282))
-        label(self.share_card, tr("模型调用占比与调用量"), (22, 16, 400, 32), 17, serif=True, bold=True)
-        self.metric_selector = segments(self.share_card, [("requests", tr("调用次数")), ("tokens", "Token")], (438, 19, 200, 30), lambda key: self._refresh_statistics())
-        self.share_chart = SharesChart(self.share_card, (22, 73, 616, 190))
+            x += width + 16
+        self.tokens_tile, self.requests_tile, self.success_tile, self.mitigation_tile = self.metric_tiles
+        self.mitigation_tile.footnote = label(
+            self.mitigation_tile, "", (20, 60, self.mitigation_tile.width() - 40, 19), 12, muted=True)
+        self.share_card = card(self.usage_host, (846, 100, 464, 284), border=edge)
+        label(self.share_card, tr("模型调用占比与调用量"), (22, 16, 246, 32), 17, serif=True, bold=True)
+        self.metric_selector = segments(self.share_card, [("requests", tr("调用次数")), ("tokens", "Token")], (284, 19, 158, 30), lambda key: self._refresh_statistics())
+        self.share_chart = SharesChart(self.share_card, (22, 65, 420, 197))
         self.volume_chart = self.share_chart
-        self.error_card = card(self.usage_host, (30, 426, 660, 298))
-        label(self.error_card, tr("标准化错误类别"), (22, 14, 460, 32), 17, serif=True, bold=True)
-        self.error_chart = ErrorsChart(self.error_card, (22, 58, 616, 224))
-        self.log_card = card(self.usage_host, (706, 128, 604, 596))
+        self.error_card = card(self.usage_host, (846, 400, 464, 324), border=edge)
+        label(self.error_card, tr("标准化错误类别"), (22, 14, 420, 32), 17, serif=True, bold=True)
+        self.error_chart = ErrorsChart(self.error_card, (22, 56, 420, 246))
+        self.log_card = card(self.usage_host, (30, 100, 800, 624), border=edge)
         label(self.log_card, tr("实时日志"), (22, 16, 248, 32), 17, serif=True, bold=True)
-        self.filter = segments(self.log_card, [(key, tr(title)) for key, title, _ in self.LEVELS], (286, 19, 272, 30), self._apply_filter)
-        self.clear_button = button(self.log_card, "", (566, 21, 20, 26), self.clear_logs, link=True)
+        self.filter = segments(self.log_card, [(key, tr(title)) for key, title, _ in self.LEVELS], (476, 19, 272, 30), self._apply_filter)
+        self.clear_button = button(self.log_card, "", (758, 21, 20, 26), self.clear_logs, link=True)
         self.clear_button.setIcon(icons.icon("trash", theme.current.ink2, 15)); self.clear_button.setToolTip(tr("清空"))
-        self._content_font = _pixel_font(theme.FONT_FAMILY, 13)
-        self._content_metrics = QFontMetrics(self._content_font)
-        self.list_widget = scroll_list(self.log_card, (22, 60, 558, 512))
-        self.list_widget.setFont(self._content_font)
+        self.log_header = QFrame(self.log_card)
+        self.log_header.setGeometry(22, 56, 756, 28)
+        self.log_header.setObjectName("liveLogHeader")
+        header_fill = theme._mix(palette.wash, palette.surface, .48)
+        self.log_header.setStyleSheet(f"QFrame#liveLogHeader {{ background: {header_fill}; border-radius: 5px; }}")
+        for title, x, width, alignment in LOG_COLUMNS:
+            heading = label(self.log_header, tr(title), (x, 0, width, 28), 13, muted=True)
+            heading.setAlignment(alignment | Qt.AlignVCenter)
+        self.log_header.show()
+        self.list_widget = scroll_list(self.log_card, (22, 84, 756, 518))
+        delegate = _LogRowDelegate(self.list_widget)
+        self._content_metrics = delegate.content_metrics
+        self._duration_metrics = delegate.duration_metrics
+        self.list_widget.setFont(delegate.content_font)
         self.list_widget.setUniformItemSizes(False)
         self.list_widget.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.list_widget.setItemDelegate(_LogRowDelegate(self.list_widget))
+        self.list_widget.setMouseTracking(True)
+        self.list_widget.setItemDelegate(delegate)
         self._logs_dirty = False
         self.trip_host = QWidget(self); self.trip_host.setGeometry(0, 82, 1340, 724); self.trip_host.hide()
         self.trip_list_card = card(self.trip_host, (30, 0, 834, 724))
@@ -708,6 +848,13 @@ class LogsPage(existing.LogsPage):
         self.trip_detail = card(self.trip_host, (880, 0, 430, 724))
         self._selected_trip = ""
         self._entry = None
+        self.mitigation_host = QWidget(self)
+        self.mitigation_host.setGeometry(0, 82, 1340, 724)
+        self.mitigation_host.hide()
+        self._build_mitigations(edge, header_fill)
+        self._mitigations_request = False
+        self._mitigations_pending = False
+        self._mitigations_dates = None
         self.bridge.events_appended.connect(self._append)
         self.query_date.dateChanged.connect(self._on_range_changed)
         self.query_end.dateChanged.connect(self._on_range_changed)
@@ -723,19 +870,122 @@ class LogsPage(existing.LogsPage):
     def show_tab(self, key):
         self.tabs.setValue(key)
         trips = key == "trips"
-        self.query_host.setVisible(not trips); self.usage_host.setVisible(not trips)
-        self.trip_export.setVisible(trips); self.trip_host.setVisible(trips)
-        if trips: self._refresh_trips()
-        else: self._refresh_statistics(); self._render_all()
+        usage = key == "usage"
+        self.query_host.setVisible(not trips)
+        self.export_button.setVisible(usage)
+        self.usage_host.setVisible(usage)
+        self.trip_export.setVisible(trips)
+        self.trip_host.setVisible(trips)
+        self.mitigation_host.setVisible(key == "mitigations")
+        self.refresh()
+
+    def show_today_mitigations(self):
+        self.period.setValue("day")
+        today = QDate.currentDate()
+        self._sync_range(today, today)
+        self.show_tab("mitigations")
+
+    def _build_mitigations(self, edge, header_fill):
+        panel = card(self.mitigation_host, (30, 0, 1280, 724), border=edge)
+        self.mitigation_heading = label(panel, tr("波动化解"), (22, 14, 670, 32), 17, serif=True, bold=True)
+        self.mitigation_hint = label(panel, "", (700, 14, 558, 32), 13, muted=True)
+        self.mitigation_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.mitigation_table = QTableView(panel)
+        table = self.mitigation_table
+        table.setGeometry(22, 58, 1236, 644)
+        table.setModel(_MitigationsModel(table))
+        table.setWordWrap(False)
+        table.setAlternatingRowColors(True)
+        table.setShowGrid(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        table.verticalHeader().hide()
+        table.verticalHeader().setDefaultSectionSize(32)
+        header = table.horizontalHeader()
+        header.setFixedHeight(32)
+        header.setSectionResizeMode(QHeaderView.Fixed)
+        for column, width in enumerate((177, 221, 118, 202, 202, 171, 122)):
+            table.setColumnWidth(column, width)
+        table.setStyleSheet(
+            f"QTableView {{ background: {theme.current.surface}; color: {theme.current.ink}; "
+            f"alternate-background-color: {header_fill}; border: none; font-size: 13px; }}"
+            f"QTableView::item {{ padding: 0 10px; }}"
+            f"QHeaderView {{ background: {header_fill}; }}"
+            f"QHeaderView::section {{ background: {header_fill}; color: {theme.current.ink2}; "
+            f"border: none; padding: 0 10px; font-size: 13px; }}")
+
+    def _query_dates(self):
+        return self.query_date.date().toPython(), self.query_end.date().toPython()
+
+    def _refresh_mitigations(self):
+        if not self.mitigation_host.isVisible():
+            return
+        dates = self._query_dates()
+        if dates != self._mitigations_dates:
+            self.mitigation_table.model().replace([])
+            self.mitigation_heading.setText(tr("波动化解"))
+            self.mitigation_hint.setText(tr("正在读取波动化解明细…"))
+        if self._mitigations_request:
+            self._mitigations_pending = True
+            return
+        self._mitigations_request = True
+        self._mitigations_pending = False
+        activity = self.bridge.gateway.activity
+        self.bridge.run(lambda: activity.mitigation_history(*dates),
+                        lambda result: self._finish_mitigations(dates, result),
+                        lambda _error: self._finish_mitigations(dates, None))
+
+    def _finish_mitigations(self, dates, result):
+        self._mitigations_request = False
+        if self.tabs.value() == "mitigations" and dates == self._query_dates():
+            if result is None:
+                self.mitigation_hint.setText(tr("无法读取波动化解明细"))
+            else:
+                total, rows = result
+                model = self.mitigation_table.model()
+                scrollbar = self.mitigation_table.verticalScrollBar()
+                position = scrollbar.value() if self._mitigations_dates == dates else 0
+                added = len(rows) - model.rowCount()
+                self._mitigations_dates = dates
+                model.replace(rows)
+                if position:
+                    scrollbar.setValue(position + max(0, added) * self.mitigation_table.verticalHeader().defaultSectionSize())
+                self.mitigation_heading.setText(tr("已为您化解 {0} 次波动").format(f"{total:,}"))
+                missing = max(0, total - len(rows))
+                hint = ""
+                if missing:
+                    hint = tr("{0} 条历史明细不可用").format(f"{missing:,}")
+                elif not rows:
+                    hint = tr("所选日期内没有已化解的波动")
+                self.mitigation_hint.setText(hint)
+        if self._mitigations_pending:
+            self._refresh_mitigations()
+
+    def refresh(self):
+        key = self.tabs.value()
+        if key == "trips":
+            self._refresh_trips()
+        elif key == "mitigations":
+            self._refresh_mitigations()
+        else:
+            self._render_all()
+            self._refresh_statistics()
 
     def _refresh_statistics(self, *_args):
-        stats = self.bridge.gateway.activity.range_summary(self.query_date.date().toPython(), self.query_end.date().toPython())
+        if self.tabs.value() == "mitigations":
+            self._refresh_mitigations()
+            return
+        stats = self.bridge.gateway.activity.range_summary(*self._query_dates())
         count = int(stats.get("requests") or 0)
-        for tile, value in zip(self.metric_tiles, (f"{count:,}", f"{int(stats.get('tokens') or 0):,}",
-                f"{int(stats.get('success') or 0) / count * 100:.2f}%" if count else "—", str(int(stats.get("mitigated") or 0)))):
+        success_rate = f"{int(stats.get('success') or 0) / count:.2%}" if count else "—"
+        values = (f"{int(stats.get('tokens') or 0):,}", f"{count:,}",
+                  success_rate, f"{int(stats.get('mitigated') or 0):,}")
+        for tile, value in zip(self.metric_tiles, values):
             tile.value_label.setText(value)
         by = stats.get("mitigated_by") or {}
-        self.mitigation_tile.footnote.setText(existing._mitigation_breakdown(by).replace("临时故障", "故障"))
+        breakdown = existing._mitigation_breakdown(by).replace("临时故障", "故障")
+        self.mitigation_tile.footnote.setText(breakdown)
+        full_text_tip(self.mitigation_tile.footnote, breakdown)
         self.share_chart.set_data(stats.get("models") or {}, self.metric_selector.value(), count)
         mitigated = dict(by)
         mitigated["unavailable"] = sum(int(by.get(key) or 0) for key in ("unavailable", "switched_channel", "transient_400"))
@@ -747,6 +997,10 @@ class LogsPage(existing.LogsPage):
             self._logs_dirty = True
             if self.tabs.value() == "trips":
                 self._refresh_trips()
+            elif self.tabs.value() == "mitigations" and any(
+                (event.get("request_result") or {}).get("mitigated") for event in events or ()
+            ):
+                self._refresh_mitigations()
             return
         levels = self._levels_for(self.filter.value())
         self.list_widget.setUpdatesEnabled(False)
@@ -782,20 +1036,41 @@ class LogsPage(existing.LogsPage):
         neutral = event.get("level") == "warning" or any(
             word in message for word in ("重试", "冷却", "切换", "连接失败"))
         failed = event.get("level") == "error"
-        if result is not None:
+        request_fields = None
+        tooltip = ""
+        if isinstance(result, dict):
             ok = bool(result.get("ok"))
             failed = not ok
-            recovered = bool(result.get("mitigated")) or neutral
-            status = (tr("重试后成功") if ok and recovered else
-                      tr("成功") if ok else
-                      tr("失败 {0}").format(result.get("status") or event.get("status") or ""))
-            message = f"{result.get('model') or ''} · {status} · {float(result.get('elapsed') or 0):.1f}s"
-            neutral = ok and recovered
-        ink = palette.seal if failed else palette.ink
-        dot_color = palette.seal if failed else palette.ink2 if neutral else palette.accent
+            neutral = ok and (bool(result.get("mitigated")) or neutral)
+            code = result.get("status") or event.get("status")
+            if neutral:
+                status = tr("重试后成功")
+            elif ok:
+                status = tr("成功")
+            else:
+                status = tr("失败 {0}").format(code) if code else tr("失败")
+            elapsed = result.get("elapsed")
+            duration = f"{float(elapsed):.1f} {tr('秒')}" if elapsed is not None else "—"
+            model, provider = (str(result.get(key) or "—") for key in ("model", "provider"))
+            request_fields = model, provider, status, duration
+            message = " · ".join(request_fields)
+            for (title, _, width, _), value in zip(LOG_COLUMNS[1:], request_fields):
+                metrics = self._duration_metrics if title == "用时" else self._content_metrics
+                if metrics.horizontalAdvance(value) > width - (14 if title == "状态" else 0):
+                    tooltip = message
+                    break
+            if neutral and self._content_metrics.horizontalAdvance(status) > LOG_COLUMNS[3][2] - 14:
+                request_fields = model, provider, tr("化解"), duration
+        status_ink = self._failure_ink if failed else palette.ink2 if neutral else self._success_ink
+        ink = status_ink if request_fields else palette.ink
+        dot_color = palette.accent
+        if failed:
+            dot_color = palette.seal
+        elif neutral and not request_fields:
+            dot_color = palette.ink2
         mark = "○" if neutral and not failed else "●"
         stamp = str(event.get("time") or "")
-        height = self._row_height(message)
+        height = LOG_ROW_HEIGHT if request_fields else self._row_height(message)
         item = QListWidgetItem(f"{stamp}  {mark}  {message}")
         item.setData(LOG_TIME_ROLE, stamp)
         item.setData(LOG_DOT_ROLE, mark)
@@ -804,10 +1079,14 @@ class LogsPage(existing.LogsPage):
         item.setData(LOG_DOT_COLOR_ROLE, dot_color)
         item.setData(LOG_HEIGHT_ROLE, height)
         item.setData(LOG_EVENT_ROLE, dict(event))
+        if request_fields:
+            item.setData(LOG_REQUEST_FIELDS_ROLE, request_fields)
+        elif height > LOG_ROW_HEIGHT or self._content_metrics.horizontalAdvance(message) > LOG_CONTENT_WIDTH:
+            tooltip = message
         item.setSizeHint(QSize(0, height))
         item.setForeground(QColor(ink))
-        if height > LOG_ROW_HEIGHT or self._content_metrics.horizontalAdvance(message) > LOG_CONTENT_WIDTH:
-            item.setToolTip(message)
+        if tooltip:
+            item.setToolTip(tooltip)
         self._drop_placeholder()
         if prepend:
             self.list_widget.insertItem(0, item)
@@ -832,9 +1111,10 @@ class LogsPage(existing.LogsPage):
             return
         item = QListWidgetItem(tr("暂无日志 · 服务启动或配置变更后会显示在这里"))
         item.setData(LOG_PLACEHOLDER_ROLE, True)
-        item.setData(LOG_HEIGHT_ROLE, 512)
+        height = self.list_widget.height()
+        item.setData(LOG_HEIGHT_ROLE, height)
         item.setFlags(Qt.NoItemFlags)
-        item.setSizeHint(QSize(0, 512))
+        item.setSizeHint(QSize(0, height))
         self.list_widget.addItem(item)
 
     def _fit_rows(self):
@@ -855,7 +1135,7 @@ class LogsPage(existing.LogsPage):
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
-        if getattr(self, "_logs_dirty", False):
+        if getattr(self, "_logs_dirty", False) and self.tabs.value() == "usage":
             self._render_all()
             self._refresh_statistics()
 

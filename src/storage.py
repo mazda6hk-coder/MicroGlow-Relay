@@ -21,7 +21,7 @@ from model_names import assign_slug
 
 
 APP_NAME = "MicroGlow Relay"
-VERSION = "1.8"
+VERSION = "2.0"
 ROUTER_MODEL = "microglow-relay"
 # 形状教训缓存有效期：7 天。Codex/上游修复后自动过期，避免长期套用旧降级。
 SHAPE_LESSON_TTL = 7 * 24 * 3600
@@ -232,8 +232,25 @@ def _validate_channels(value) -> list[dict]:
     return cleaned
 
 
+def _strip_inline_api_keys(profile) -> bool:
+    """Remove plaintext fields outside the dedicated secret storage."""
+    if not isinstance(profile, dict):
+        return False
+    channels = profile.get("channels")
+    records = [profile, *(channels if isinstance(channels, list) else [channels])]
+    changed = False
+    for record in records:
+        if isinstance(record, dict) and "api_key" in record:
+            del record["api_key"]
+            changed = True
+    return changed
+
+
 def validate_profile(profile: dict, *, require_custom_name: bool = True) -> dict:
+    if not isinstance(profile, dict):
+        raise ValueError("模型配置必须是对象。")
     result = validate_connection(profile, require_custom_name=require_custom_name)
+    result.pop("api_key", None)
     result["model"] = str(result.get("model") or "").strip()
     if not result["model"] or len(result["model"]) > 200:
         raise ValueError("请填写模型名称，且长度不能超过 200 个字符。")
@@ -272,22 +289,40 @@ class Settings:
         self.directory = Path(directory)
         self.path = self.directory / "microglow-relay-settings.json"
         self.lock = threading.RLock()
+        self.needs_migration_save = False
         if self.path.exists():
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 if data.get("schema") != 2 or not isinstance(data.get("profiles"), list):
                     raise ValueError("配置版本不受支持")
-                data["profiles"] = [
-                    validate_profile(profile, require_custom_name=False)
-                    for profile in data["profiles"]
-                ]
+                quarantine = data.get("quarantined_profiles", [])
+                changed = not isinstance(quarantine, list)
+                if changed:
+                    quarantine = [quarantine]
+                for profile in quarantine:
+                    if _strip_inline_api_keys(profile):
+                        changed = True
+                profiles = []
+                for profile in data["profiles"]:
+                    if _strip_inline_api_keys(profile):
+                        changed = True
+                    try:
+                        profiles.append(validate_profile(profile, require_custom_name=False))
+                    except (ValueError, OverflowError):
+                        quarantine.append(profile)
+                        if isinstance(profile, dict) and profile.get("id") == data.get("selected"):
+                            data["selected"] = ""
+                        changed = True
+                data["profiles"] = profiles
+                if quarantine:
+                    data["quarantined_profiles"] = quarantine
                 self.data = data
                 # 1.4 起 slug 是定名后冻结的存储值；旧配置首次加载时补一次。
-                if self._backfill_slugs():
+                if self._backfill_slugs() or changed:
                     try:
                         self.save()
-                    except Exception:  # noqa: BLE001 - 补名失败不挡住启动
-                        pass
+                    except OSError:
+                        self.needs_migration_save = True
             except Exception as error:
                 raise RuntimeError(f"新版配置无法读取，原文件已保留：{self.path}") from error
         else:
@@ -303,6 +338,7 @@ class Settings:
     def save(self) -> None:
         with self.lock:
             atomic_write(self.path, json.dumps(self.data, ensure_ascii=False, indent=2))
+            self.needs_migration_save = False
 
     # ---------------------------------------------------------- shape lessons
     def shape_lessons(self) -> dict:
@@ -336,7 +372,13 @@ class Settings:
 
     def snapshot(self) -> dict:
         with self.lock:
-            return copy.deepcopy(self.data)
+            return copy.deepcopy({key: value for key, value in self.data.items()
+                                  if key != "quarantined_profiles"})
+
+    @property
+    def quarantined_profile_count(self) -> int:
+        with self.lock:
+            return len(self.data.get("quarantined_profiles", []))
 
     def local_token(self) -> str:
         with self.lock:
@@ -345,6 +387,26 @@ class Settings:
     def profiles(self) -> list[dict]:
         with self.lock:
             return [self._public(item) for item in self.data["profiles"]]
+
+    def routing_profiles(self) -> tuple[str, list[dict]]:
+        """Snapshot a request's routing choices and their still-protected credentials."""
+        with self.lock:
+            return self.data["selected"], copy.deepcopy(self.data["profiles"])
+
+    @staticmethod
+    def with_routing_key(profile: dict, channel_index: int = -1) -> dict:
+        """Resolve only the credential for the chosen upstream."""
+        result = dict(profile)
+        result.pop("_group_members", None)
+        if "secret" not in result and "channel_secrets" not in result:
+            return result  # Native passthrough or a connection test's unsaved draft.
+        secret = result.pop("secret", "")
+        channel_secrets = result.pop("channel_secrets", [])
+        if channel_index >= 0 and result.get("channels"):
+            secret = (channel_secrets[channel_index].get("secret", "")
+                      if channel_index < len(channel_secrets) else "")
+        result["api_key"] = unprotect(secret)
+        return result
 
     def selected(self, include_key: bool = False) -> dict:
         with self.lock:
@@ -535,6 +597,7 @@ class Settings:
     @staticmethod
     def _public(profile: dict) -> dict:
         result = copy.deepcopy(profile)
+        _strip_inline_api_keys(result)
         result.pop("secret", None)
         result.pop("channel_secrets", None)
         return result

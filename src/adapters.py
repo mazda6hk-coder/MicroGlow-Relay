@@ -28,6 +28,9 @@ def compact_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+MAX_SSE_EVENT_CHARS = 32 * 1024 * 1024
+
+
 def read_sse(lines):
     """Yield JSON values from an SSE stream, including multiline data fields.
 
@@ -37,6 +40,7 @@ def read_sse(lines):
     """
     data = []
     raw_lines = []
+    data_chars = raw_chars = 0
     saw_data = False
     for raw in lines:
         line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
@@ -44,6 +48,7 @@ def read_sse(lines):
             if data:
                 payload = "\n".join(data)
                 data.clear()
+                data_chars = 0
                 if payload == "[DONE]":
                     yield payload
                 else:
@@ -53,9 +58,17 @@ def read_sse(lines):
                         raise ProtocolFailure("上游返回了无效的流式数据。", 502, "bad_upstream_stream") from error
             continue
         if line.startswith("data:"):
-            saw_data = True
+            if not saw_data:
+                saw_data = True
+                raw_lines.clear()
+            data_chars += len(line) + 1
+            if data_chars > MAX_SSE_EVENT_CHARS:
+                raise ProtocolFailure("上游单个流式事件过大。", 502, "upstream_event_too_large")
             data.append(line[5:].lstrip())
-        else:
+        elif not saw_data and (raw_lines or line.lstrip().startswith("{")):
+            raw_chars += len(line) + (1 if raw_lines else 0)
+            if raw_chars > MAX_SSE_EVENT_CHARS:
+                raise ProtocolFailure("上游 JSON 响应过大。", 502, "upstream_event_too_large")
             raw_lines.append(line)
     if data:
         payload = "\n".join(data)
@@ -69,11 +82,10 @@ def read_sse(lines):
         return
     if not saw_data and raw_lines:
         joined = "\n".join(raw_lines).strip()
-        if joined.startswith("{"):
-            try:
-                yield json.loads(joined)
-            except json.JSONDecodeError:
-                pass
+        try:
+            yield json.loads(joined)
+        except json.JSONDecodeError:
+            pass
 
 
 # namespace 展平分隔符：双下划线。三家参考实现（sub2api / cc-switch /

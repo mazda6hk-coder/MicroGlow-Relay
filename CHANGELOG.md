@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.0] - 2026-12-28
+
+### Added
+
+- Disruption history in Logs. Open the resolved count to see successful recoveries for the selected dates, including the model, failure category, providers and duration.
+
+### Changed
+
+- Logs now show Token usage, requests, success rate and resolved disruptions together, with a wider live log and clearly labeled status columns.
+- Recent requests show the provider used for the request and the client name. Codex and Claude Code access switches reflect their active state.
+- Same-model supplier switches use a short message naming the affected and receiving providers.
+
+### Fixed
+
+- Improved upstream retry handling, request accounting and shutdown behavior.
+- Restored Linux startup, per-user data paths and desktop autostart. Linux update checks use the Linux AppImage feed.
+
 ## [1.8] - 2026-12-24
 
 ### Fixed

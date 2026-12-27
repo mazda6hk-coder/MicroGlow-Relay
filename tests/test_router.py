@@ -224,6 +224,53 @@ class StorageTests(unittest.TestCase):
             self.assertNotIn("sk-secret-value", raw)
             self.assertEqual(store.profile(saved["id"], include_key=True)["api_key"], "sk-secret-value")
 
+    def test_inline_api_keys_are_ignored_while_explicit_keys_survive_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Settings(Path(directory))
+            draft = profile(api_key="ignored-main", channels=[
+                {"label": "primary", "base_url": "http://localhost:1", "api_key": "ignored-primary"},
+                {"label": "backup", "base_url": "http://localhost:2", "api_key": "ignored-backup"},
+            ])
+            saved = store.upsert(draft, "fixture-main", channel_keys=["fixture-primary", "fixture-backup"])
+            store.upsert(dict(draft, id=saved["id"]))
+            on_disk = store.path.read_text(encoding="utf-8")
+            self.assertNotIn('"api_key"', on_disk)
+            public_profile = store.profiles()[0]
+            self.assertNotIn("api_key", public_profile)
+            self.assertTrue(all("api_key" not in channel for channel in public_profile["channels"]))
+            restored = Settings(store.directory).profile(saved["id"], include_key=True)
+            self.assertEqual(restored["api_key"], "fixture-main")
+            self.assertEqual([channel["api_key"] for channel in restored["channels"]],
+                             ["fixture-primary", "fixture-backup"])
+
+    def test_legacy_inline_keys_are_removed_and_invalid_profiles_are_quarantined(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Settings(Path(directory))
+            saved = store.upsert(profile(), "fixture-encrypted")
+            data = store.snapshot()
+            data["profiles"][0]["api_key"] = "unused-inline-key"
+            invalid = profile(id="invalid", output_tokens=128000, api_key="unused-invalid-key",
+                              channels=[{"label": "backup", "api_key": "unused-channel-key"}])
+            data["profiles"].extend([invalid, None])
+            data["selected"] = invalid["id"]
+            store.path.write_text(json.dumps(data), encoding="utf-8")
+
+            with patch("storage.atomic_write", side_effect=PermissionError):
+                read_only = Settings(store.directory)
+            self.assertTrue(read_only.needs_migration_save)
+            self.assertEqual(json.loads(store.path.read_text(encoding="utf-8")), data)
+
+            restored = Settings(store.directory)
+            self.assertEqual(restored.quarantined_profile_count, 2)
+            self.assertEqual(restored.snapshot()["selected"], "")
+            self.assertEqual(restored.profile(saved["id"], include_key=True)["api_key"], "fixture-encrypted")
+            restored.select(saved["id"])
+            on_disk = store.path.read_text(encoding="utf-8")
+            self.assertNotIn('"api_key"', on_disk)
+            del invalid["api_key"], invalid["channels"][0]["api_key"]
+            self.assertEqual(json.loads(on_disk)["quarantined_profiles"], [invalid, None])
+            self.assertEqual(Settings(store.directory).quarantined_profile_count, 2)
+
 
 class AdapterTests(unittest.TestCase):
     def test_image_and_tools_are_translated(self):
@@ -267,19 +314,17 @@ class AdapterTests(unittest.TestCase):
 class GatewayTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.supplier = MockSupplier()
+        self.addCleanup(self.supplier.close)
         self.settings = Settings(Path(self.temp.name))
         saved = self.settings.upsert(profile(base_url=self.supplier.url + "/chat/completions"), "sk-test")
         self.profile_id = saved["id"]
         self.gateway = Gateway(self.settings)
+        self.addCleanup(self.gateway.close)
         self.gateway.start(0)
         self.url = f"http://127.0.0.1:{self.gateway.port}/v1/responses"
         self.headers = {"Authorization": "Bearer " + self.settings.local_token()}
-
-    def tearDown(self):
-        self.gateway.stop()
-        self.supplier.close()
-        self.temp.cleanup()
 
     def test_non_stream_roundtrip(self):
         response = httpx.post(self.url, headers=self.headers, json={"model": ROUTER_MODEL, "input": "hello", "stream": False}, timeout=10)
@@ -783,6 +828,23 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(store.profile(saved["id"], include_key=True)["api_key"], "sk-saved")
             finally:
                 supplier.close()
+
+    def test_automatic_probe_leaves_usage_trip_and_settings_files_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Settings(Path(directory))
+            activity = ActivityLog(store.directory)
+            activity.add(profile=profile(), elapsed=0.1, status=200, input_tokens=4, output_tokens=6)
+            activity.trips.flush()
+            original = {path.name: path.read_bytes() for path in store.directory.iterdir()}
+            supplier = MockSupplier()
+            self.addCleanup(supplier.close)
+            draft = profile(base_url=supplier.url + "/chat/completions", _probe_single=True)
+
+            with patch.object(Gateway, "_create_telemetry") as creator:
+                self.assertIn("OK", probe_profile(store, draft, "sk-probe", automatic=True))
+            creator.assert_not_called()
+            self.assertEqual(len(supplier.requests), 1)
+            self.assertEqual({path.name: path.read_bytes() for path in store.directory.iterdir()}, original)
 
     def test_activity_and_reasoning_stores(self):
         with tempfile.TemporaryDirectory() as directory:

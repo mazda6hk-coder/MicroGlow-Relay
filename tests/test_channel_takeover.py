@@ -61,6 +61,8 @@ class TakeoverTests(unittest.TestCase):
         rows=self.gateway.activity.recent(10)
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0].get('mitigated'),cause)
+        self.assertEqual(rows[0].get('first_failure_reason'),cause)
+        self.assertIs(rows[0].get('switched_channel'),True)
         self.assertTrue(rows[0]['ok'])
         self.assertIn((self.settings.selected()['id'],0),self.gateway.channel_router.cooling())
         self.assertEqual(self.backup.requests[0]['model'],'demo-model')
@@ -104,6 +106,8 @@ class TakeoverTests(unittest.TestCase):
     def test_rate_limit_reaches_backup(self):
         self.primary.status=429;self.primary.retry_after='0';self.start()
         self.assert_rescued(self.post(),'rate_limit')
+        switches = [event["message"] for event in self.gateway.recent_events() if "接续任务" in event["message"]]
+        self.assertEqual(switches, ["测试供应商的渠道 1 异常，已切换至渠道 2 接续任务。"])
 
     def test_long_retry_after_switches_provider_without_repeating_that_channel(self):
         self.primary.status=429;self.primary.retry_after='120';self.start()
@@ -142,7 +146,10 @@ class TakeoverTests(unittest.TestCase):
         self.assertEqual(response.status_code,503)
         self.assertEqual(self.primary.connection_count,2)
         self.assertEqual(self.backup.connection_count,3)
-        self.assertFalse(self.gateway.activity.recent(1)[0].get('mitigated'))
+        row=self.gateway.activity.recent(1)[0]
+        self.assertFalse(row.get('mitigated'))
+        self.assertEqual(row['first_failure_reason'],'rate_limit')
+        self.assertIs(row['switched_channel'],True)
 
     def test_started_stream_is_not_replayed(self):
         self.primary.truncate_stream=True;self.start()

@@ -202,7 +202,7 @@ class LegacyMigrationTests(unittest.TestCase):
 class ShutdownTests(unittest.TestCase):
     def test_service_stop_does_not_upload_and_repeated_exit_uploads_once(self):
         with tempfile.TemporaryDirectory(prefix="microglow-exit-once-") as directory:
-            gateway = Gateway(Settings(Path(directory)))
+            gateway = Gateway(Settings(Path(directory)), with_telemetry=False)
             runtime = Mock()
             gateway.telemetry = runtime
             gateway.start(0)
@@ -211,7 +211,8 @@ class ShutdownTests(unittest.TestCase):
             gateway.shutdown()
             gateway.shutdown()
             gateway.stop()
-            runtime.flush.assert_called_once_with()
+            runtime.flush.assert_called_once()
+            self.assertGreater(runtime.flush.call_args.kwargs["timeout"], 0)
 
     def test_failed_legacy_batch_waits_for_next_exit_without_changing_id(self):
         with tempfile.TemporaryDirectory(prefix="microglow-exit-retry-") as directory:
@@ -253,11 +254,11 @@ class ShutdownTests(unittest.TestCase):
             gateway.telemetry.uploader = client
             gateway.shutdown()
             client.upload.assert_not_called()
-            another = Gateway(Settings(Path(directory) / "another"))
+            another = Gateway(Settings(Path(directory) / "another"), with_telemetry=False)
             another.telemetry = Mock(flush=Mock(side_effect=OSError("synthetic failure")))
             another.shutdown()
             another.shutdown()
-            another.telemetry.flush.assert_called_once_with()
+            another.telemetry.flush.assert_called_once()
 
     def test_held_channel_batch_does_not_block_gateway_shutdown(self):
         with tempfile.TemporaryDirectory(prefix="microglow-channel-shutdown-") as directory:

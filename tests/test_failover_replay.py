@@ -24,7 +24,7 @@ for item in (str(ROOT), str(ROOT / "src"), str(ROOT / "tests")):
 from channels import same_model_group
 from test_router import MockSupplier
 from server import Gateway
-from storage import Settings
+from storage import Settings, unprotect
 
 
 def profile(url, model="demo-model", **details):
@@ -117,11 +117,11 @@ class SameModelFailoverTests(unittest.TestCase):
         self.backup.close()
         self.temp.cleanup()
 
-    def post(self, stream=True):
+    def post(self, stream=True, **options):
         history = [{"role": "user", "content": [{"type": "input_text", "text": "完整旧上下文与工具结果必须保留"}]},
                    {"role": "user", "content": [{"type": "input_text", "text": "继续"}]}]
         return httpx.post(self.url, headers=self.auth, timeout=30, trust_env=False,
-                          json={"model": self.first_id, "input": history, "stream": stream})
+                          json={"model": self.first_id, "input": history, "stream": stream, **options})
 
     def test_direct_slug_replays_whole_turn_then_probes_primary(self):
         with patch("channels.random.choices", side_effect=first), patch(
@@ -147,10 +147,20 @@ class SameModelFailoverTests(unittest.TestCase):
         self.assertEqual(solo["id"], self.first_id)
         self.assertTrue(solo["_probe_single"])
         self.assertEqual(solo["channels"], [])
+        self.assertTrue(probe.call_args.kwargs["automatic"])
         messages = [e["message"] for e in self.gateway.recent_events()]
-        self.assertTrue(any("已切备用线路" in message for message in messages))
-        self.assertTrue(any("备用线路已接通" in message for message in messages))
+        self.assertEqual(
+            [message for message in messages if "接续任务" in message],
+            ["测试供应商异常，已切换至备用云供应商的同名模型接续任务。"],
+        )
         self.assertTrue(any("原渠道探活成功" in message for message in messages))
+        for _ in range(50):
+            rows = self.gateway.activity.recent(1)
+            if rows:
+                break
+            time.sleep(0.02)
+        self.assertEqual(rows[0]["failed_provider"], "测试供应商")
+        self.assertEqual(rows[0]["provider"], "备用云")
 
     def test_primary_probe_failure_keeps_backup_selected(self):
         with patch("channels.random.choices", side_effect=first), patch(
@@ -184,14 +194,17 @@ class SameModelFailoverTests(unittest.TestCase):
         self.addCleanup(chat.close)
         self.settings.upsert(profile(chat.url + "/chat/completions", protocol="chat",
                                      provider_name="chat 备用云"), "")
+        self.settings.record_shape_lesson("chat 备用云", "demo-model", ["strip_response_format"])
         with patch("channels.random.choices", side_effect=first), patch(
                 "server.probe_profile", return_value="连接成功 · OK"):
-            response = self.post()
+            response = self.post(text={"format": {"type": "json_object"}})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("OK", response.text)
         self.assertIn("response.created", response.text)
         self.assertNotIn("response.failed", response.text)
         self.assertEqual(len(chat.requests), 1)
+        self.assertEqual(self.primary.requests[0]["text"]["format"]["type"], "json_object")
+        self.assertNotIn("response_format", chat.requests[0])
         contents = [message.get("content") for message in chat.requests[0]["messages"]]
         self.assertIn("完整旧上下文与工具结果必须保留", str(contents))
         self.assertIn("继续", str(contents))
@@ -206,12 +219,7 @@ class SameModelFailoverTests(unittest.TestCase):
 
 
 class SameModelKeyTests(unittest.TestCase):
-    """1.8 回归：同名跨供应商备用渠道必须各自带上自己的 API Key。
-
-    1.7 的 _group_profile 用 settings.profiles()（public 视图，secret 已被剥掉）
-    组合同名模型对端，对端渠道的 api_key 是空串，Authorization 头直接缺失，
-    上游回 401。这里用两把不同的 key 强制走到对端，验证发出去的是对端自己的 key。
-    """
+    """同名供应商各用自己的 API Key，仅解密实际尝试的渠道。"""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="mg-samekey-")
@@ -219,8 +227,11 @@ class SameModelKeyTests(unittest.TestCase):
         self.backup = FakeResponses("ok")
         self.settings = Settings(Path(self.temp.name))
         self.first_id = self.settings.upsert(profile(self.primary.url), "sk-primary")["id"]
-        self.backup_id = self.settings.upsert(
-            profile(self.backup.url, provider_name="备用云"), "sk-backup")["id"]
+        self.backup_id = self.settings.upsert(profile(
+            self.backup.url, provider_name="备用云", channels=[
+                {"label": "先选", "base_url": self.primary.url},
+                {"label": "后选", "base_url": self.backup.url},
+            ]), "sk-backup-profile", channel_keys=["sk-backup-first", "sk-backup"])["id"]
         self.gateway = Gateway(self.settings, with_telemetry=False, load_activity=False)
         self.gateway.start(0)
         self.auth = {"Authorization": "Bearer " + self.settings.local_token()}
@@ -236,7 +247,8 @@ class SameModelKeyTests(unittest.TestCase):
         def second(population, weights=None, **_kwargs):
             return [population[-1]]
 
-        with patch("channels.random.choices", side_effect=second):
+        with patch("channels.random.choices", side_effect=second), patch(
+                "storage.unprotect", wraps=unprotect) as decrypt:
             response = httpx.post(
                 self.url, headers=self.auth, timeout=30, trust_env=False,
                 json={"model": self.first_id,
@@ -247,6 +259,7 @@ class SameModelKeyTests(unittest.TestCase):
         self.assertEqual(len(self.backup.requests), 1, "请求应被路由到同名备用渠道")
         self.assertEqual(self.backup.auth_headers[-1], "Bearer sk-backup")
         self.assertEqual(self.primary.auth_headers, [])
+        self.assertEqual(decrypt.call_count, 1)
 
 
 if __name__ == "__main__":

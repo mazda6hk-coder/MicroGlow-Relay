@@ -58,7 +58,7 @@ class UiRefineTests(unittest.TestCase):
         self.assertEqual(page.trip_card.size(),size)
         self.assertGreaterEqual(title.name_label.x(),title.pencil.geometry().right())
 
-    def test_number_link_reaches_usage_logs_at_both_scales_in_all_languages(self):
+    def test_number_link_reaches_todays_mitigations_at_both_scales_in_all_languages(self):
         from datetime import date
         from PySide6.QtCore import QPoint,QPointF
         from PySide6.QtGui import QFont,QFontMetrics
@@ -77,7 +77,10 @@ class UiRefineTests(unittest.TestCase):
                 scene=self.shell.canvas_proxy.mapToScene(QPointF(point))
                 QTest.mouseClick(self.shell.canvas_view.viewport(),Qt.LeftButton,pos=self.shell.canvas_view.mapFromScene(scene));self.process()
                 self.assertIs(self.shell.stack.currentWidget(),self.shell.pages['logs'],(code,size,count))
-                self.assertEqual(self.shell.pages['logs'].tabs.value(),'usage')
+                logs = self.shell.pages['logs']
+                self.assertEqual(logs.tabs.value(), 'mitigations')
+                self.assertEqual(logs.query_date.date().toPython(), date.today())
+                self.assertEqual(logs.query_end.date().toPython(), date.today())
 
     def test_compact_switches_and_history_remain_inside_trip_b(self):
         from PySide6.QtCore import QPointF
@@ -91,7 +94,8 @@ class UiRefineTests(unittest.TestCase):
             self.assertEqual(page.mitigation_lead.x(),43)
             for fields in ({'ok':False,'status':400},{'ok':True,'mitigated':'timeout'}):
                 row=page._activity_widget(dict(time='12:34:56',model='fixture',elapsed=128.07,**fields))
-                status=next(w for w in row.findChildren(QLabel) if w.x()==637)
+                status = next(w for w in row.findChildren(QLabel) if w.alignment() & Qt.AlignRight)
+                self.assertEqual(status.geometry().right() + 1, sum(page._request_cols[-1]))
                 metrics=status.fontMetrics()
                 rect=metrics.boundingRect(status.rect(),Qt.TextWordWrap,status.text()) if status.wordWrap() else metrics.boundingRect(status.text())
                 self.assertLessEqual(rect.width(),status.width(),(code,status.text()))
@@ -123,14 +127,13 @@ class UiRefineTests(unittest.TestCase):
 
     def test_recent_requests_uses_time_only_and_keeps_separate_columns(self):
         page=self.shell.pages['dashboard']
-        row=page._activity_widget(dict(time='2026-11-13 12:34:56',client='responses',model='long-model-name',elapsed=1.25,ok=True))
+        row = page._activity_widget(dict(time='2026-11-13 12:34:56', client='responses',
+                                         model='long-model-name', provider='Demo Provider', elapsed=1.25, ok=True))
         texts=[w.text() for w in row.findChildren(QLabel)]
-        self.assertIn('12:34:56',texts)
+        self.assertEqual(texts[:4], ['12:34:56', 'Codex', 'long-model-name', 'Demo Provider'])
         self.assertFalse(any('2026-11-13' in text for text in texts))
-        self.assertEqual(page._request_cols[2][1],202)
-        self.assertEqual(720-sum(page._request_cols[-1]),0)
-        self.assertEqual(page._request_cols[3][0],504)
-        self.assertEqual(page._request_cols[4][0],621)
+        self.assertEqual(len(page._request_cols), 6)
+        self.assertEqual(sum(page._request_cols[-1]), 716)
         for (x,width),(next_x,_) in zip(page._request_cols,page._request_cols[1:]):
             self.assertLessEqual(x+width,next_x)
 

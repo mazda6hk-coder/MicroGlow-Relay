@@ -7,6 +7,7 @@ from collections import deque
 from datetime import date, datetime, timedelta
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -49,9 +50,30 @@ def _row_int(row, key) -> int | None:
         return None
     try:
         value = int(row.get(key) or 0)
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
     return value if value >= 0 else None
+
+
+def _row_elapsed(row) -> float | None:
+    try:
+        elapsed = float(row.get("elapsed", 0))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return elapsed if math.isfinite(elapsed) and elapsed >= 0 else None
+
+
+def _history_timestamp(row) -> float | None:
+    """Validate the fields the in-memory history and its UI depend on."""
+    try:
+        timestamp = float(row.get("timestamp") or 0)
+        for key in ("status", "input_tokens", "output_tokens"):
+            int(row.get(key) or 0)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    if _row_elapsed(row) is None:
+        row["elapsed"] = None
+    return timestamp if math.isfinite(timestamp) else None
 
 
 def cache_hit_rate(cached: int, input_tokens: int, reported: int) -> float | None:
@@ -114,7 +136,7 @@ def _make_day_tagger():
 def _row_day(row, tag) -> str | None:
     try:
         timestamp = float(row.get("timestamp") or 0)
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return None
     return tag(timestamp)
 
@@ -126,7 +148,7 @@ def _accumulate(bucket: dict, row) -> None:
         outgoing = int(row.get("output_tokens") or 0)
         tokens = incoming + outgoing
         status = int(row.get("status") or 0)
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, OverflowError):
         return
     bucket["requests"] += 1
     bucket["success" if row.get("ok") else "failures"] += 1
@@ -156,15 +178,22 @@ def _accumulate(bucket: dict, row) -> None:
         hour = datetime.fromtimestamp(float(row.get("timestamp") or 0)).hour
         bucket["hours"][hour]["requests"] += 1
         bucket["hours"][hour]["tokens"] += tokens
-    except (ValueError, OSError, OverflowError, KeyError):
+    except (TypeError, ValueError, OSError, OverflowError, KeyError):
         pass
-    if "channel_index" in row:
-        channel_key = f"{row.get('profile_id', '')}:{max(0, int(row['channel_index']))}"
-        channel = bucket["channels"].setdefault(channel_key, {"requests": 0, "elapsed": 0.0})
-        channel["requests"] += 1
-        channel["elapsed"] += float(row.get("elapsed") or 0)
     if not row.get("ok"):
         bucket["errors"][error_category_for_status(status)] += 1
+    if "channel_index" in row:
+        try:
+            index = max(0, int(row["channel_index"]))
+        except (TypeError, ValueError, OverflowError):
+            return
+        elapsed = _row_elapsed(row)
+        if elapsed is None:
+            return
+        channel_key = f"{row.get('profile_id', '')}:{index}"
+        channel = bucket["channels"].setdefault(channel_key, {"requests": 0, "elapsed": 0.0})
+        channel["requests"] += 1
+        channel["elapsed"] += elapsed
 
 
 def _merge(target: dict, bucket: dict) -> None:
@@ -195,9 +224,13 @@ def _tail_hash(path: Path, offset: int) -> str:
     try:
         with path.open("rb") as handle:
             handle.seek(offset - length)
-            return hashlib.blake2b(handle.read(length), digest_size=16).hexdigest()
+            return _tail_digest(handle.read(length))
     except OSError:
         return ""
+
+
+def _tail_digest(data: bytes) -> str:
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
 
 
 def _last_timestamp(path: Path) -> float | None:
@@ -411,8 +444,10 @@ class ActivityLog:
                 continue
             try:
                 row = json.loads(line)
-                timestamp = float(row.get("timestamp") or 0)
-            except (AttributeError, TypeError, ValueError, UnicodeDecodeError):
+            except (ValueError, UnicodeDecodeError):
+                continue
+            timestamp = _history_timestamp(row)
+            if timestamp is None:
                 continue
             if previous is not None and timestamp < previous:
                 for _ in range(appended):
@@ -426,18 +461,16 @@ class ActivityLog:
 
     def _read_all_rows(self, path: Path, cutoff: float) -> None:
         def keep(row):
-            try:
-                timestamp = float(row.get("timestamp") or 0)
-            except (AttributeError, TypeError, ValueError):
-                return
-            if timestamp >= cutoff:
+            timestamp = _history_timestamp(row)
+            if timestamp is not None and timestamp >= cutoff:
                 self.rows.append(row)
 
         _scan_file(path, 0, keep)
 
     def add(self, *, profile: dict, elapsed: float, status: int, input_tokens=0, output_tokens=0,
             cached_tokens=None, reasoning_tokens=None, message="", request_model=None,
-            client="", mitigated="", cache_creation_input_tokens=None, channel_index=None):
+            client="", mitigated="", cache_creation_input_tokens=None, channel_index=None,
+            switched_channel=False, first_failure_reason="", failed_provider=""):
         row = {
             "timestamp": time.time(),
             "time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -457,11 +490,17 @@ class ActivityLog:
         }
         # 化解波动（口径 2026-11-10 与刘总对齐）：一次请求被重试/换渠道救活
         # 记 1 次（重试三次救活也只算 1 次），值是首次失败原因的归类——
-        # rate_limit / timeout / unavailable / switched_channel / transient_400。
+        # rate_limit / timeout / unavailable / transient_400。
+        # 历史记录可能只有 switched_channel，原始首因无法补录。
         # 字段存在 = 这一笔被救活；缺失 = 直通或最终失败。
         mitigated = str(mitigated or "").strip()
         if mitigated:
             row["mitigated"] = mitigated[:40]
+            if failed_provider:
+                row["failed_provider"] = str(failed_provider)[:100]
+        if switched_channel:
+            row["switched_channel"] = True
+            row["first_failure_reason"] = str(first_failure_reason or mitigated)[:40]
         # 请求侧模型与解析出的配置不一致时才落字段：绝大多数请求 model 就是配置 id，
         # 落了等于每行复制一遍 profile_id。真正要看的是「Codex 说用 A、实际路由到 B」——
         # 走默认入口（microglow-relay）和原生透传 slug 时都会落这一列。
@@ -480,11 +519,13 @@ class ActivityLog:
         payload = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
         with self.lock:
             self.rows.append(row)
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 entry = self.index["files"].get(self.path.name) if self._index_loaded else None
                 try:
                     before = self.path.stat().st_size
+                except FileNotFoundError:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    before = -1
                 except OSError:
                     before = -1
                 if entry is None or before < 0 or entry["offset"] != before:
@@ -506,7 +547,9 @@ class ActivityLog:
                     entry["offset"] = stat.st_size
                     entry["size"] = stat.st_size
                     entry["mtime_ns"] = stat.st_mtime_ns
-                    entry["tail"] = _tail_hash(self.path, entry["offset"])
+                    # 已核对追加前后字节数，校验锚点可使用本次写入的尾部字节。
+                    entry["tail"] = (_tail_digest(payload[-TAIL_BYTES:]) if len(payload) >= TAIL_BYTES
+                                     else _tail_hash(self.path, entry["offset"]))
                     key = _day_key(row)
                     if key is not None:
                         bucket = entry["days"].get(key)
@@ -544,6 +587,39 @@ class ActivityLog:
         if end < start:
             start, end = end, start
         return self._day_window(start, end + timedelta(days=1), start, end)
+
+    def mitigation_history(self, start: date, end: date) -> tuple[int, list[dict]]:
+        """Return the range total and all available recovered requests, newest first."""
+        if end < start:
+            start, end = end, start
+        first, last = start.isoformat(), end.isoformat()
+        tag = _make_day_tagger()
+        rows = []
+
+        def collect(row):
+            day = _row_day(row, tag)
+            if day is None or not first <= day <= last or not row.get("mitigated"):
+                return
+            timestamp = _history_timestamp(row)
+            if timestamp is not None:
+                details = {key: row.get(key) for key in (
+                    "model", "mitigated", "failed_provider", "provider", "switched_channel", "elapsed")}
+                rows.append(dict(details, timestamp=timestamp))
+
+        with self.lock:
+            total = self.range_summary(start, end)["mitigated"]
+            files = self._log_files()
+            if files:
+                for path in files:
+                    entry = self._fresh_entry(path)
+                    if entry is None or any(first <= day <= last and bucket["mitigated"]
+                                            for day, bucket in entry["days"].items()):
+                        _scan_file(path, 0, collect)
+            elif not self.index_path.exists():
+                for row in self.rows:
+                    collect(dict(row))
+        rows.sort(key=lambda row: row["timestamp"], reverse=True)
+        return total, rows
 
     def _day_window(self, lower: date, upper: date, shown_start: date, shown_end: date) -> dict:
         """Half-open [lower, upper) totals plus the inclusive range to display."""
@@ -631,7 +707,8 @@ class ActivityLog:
         with self.lock:
             rows = [row for row in self.rows if float(row.get("timestamp") or 0) >= midnight]
         successful = [row for row in rows if row.get("ok")]
-        average = sum(float(row.get("elapsed") or 0) for row in successful) / len(successful) if successful else 0
+        durations = [elapsed for row in successful if (elapsed := _row_elapsed(row)) is not None]
+        average = sum(durations) / len(durations) if durations else 0
         incoming = sum(int(row.get("input_tokens") or 0) for row in rows)
         outgoing = sum(int(row.get("output_tokens") or 0) for row in rows)
         reported = [row for row in rows if _row_int(row, "cached_tokens") is not None]

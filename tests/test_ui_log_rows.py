@@ -20,7 +20,7 @@ for path in (str(ROOT), str(ROOT / "src")):
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ["CODEX_HOME"] = str(Path(tempfile.gettempdir()) / "microglow-relay-ui-codex")
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 from server import Gateway  # noqa: E402
 from storage import Settings  # noqa: E402
@@ -35,7 +35,8 @@ SHORT_EVENT = {
     "time": "22:55:45",
     "level": "success",
     "message": "",
-    "request_result": {"ok": True, "elapsed": 3.3, "tokens": 234668, "model": "demo-model"},
+    "request_result": {"ok": True, "elapsed": 3.3, "tokens": 234668, "model": "demo-model",
+                       "provider": "示例中转"},
 }
 LONG_EVENT = {
     "time": "22:59:10",
@@ -57,7 +58,7 @@ class LogRowTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="microglow-relay-logrows-")
         self.settings = Settings(Path(self.temporary.name))
         self.settings.data["language"] = "zh-CN"
-        self.gateway = Gateway(self.settings)
+        self.gateway = Gateway(self.settings, with_telemetry=False)
         theme.apply_palette("microglow")
         self.app.setStyleSheet(theme.stylesheet())
         self.bridge = Bridge(self.settings, self.gateway)
@@ -98,15 +99,35 @@ class LogRowTests(unittest.TestCase):
         self.assertEqual(widget.spacing(), 0)
 
     def test_request_row_names_the_routed_model(self):
-        """0.5 允许一条会话内切模型，实时日志必须写明模型名。"""
+        """The delegate receives the actual model, provider, status and elapsed time."""
         widget = self._render([SHORT_EVENT])
-        self.assertIn("demo-model", widget.item(0).text())
-        # 没有模型名时不能留下悬空分隔符。
+        fields = widget.item(0).data(final_views.LOG_REQUEST_FIELDS_ROLE)
+        self.assertEqual(tuple(fields), ("demo-model", "示例中转", "成功", "3.3 秒"))
         anonymous = dict(SHORT_EVENT, request_result={"ok": True, "elapsed": 1.0,
                                                        "tokens": 10, "model": ""})
         widget = self._render([anonymous])
-        self.assertNotIn("··", widget.item(0).text())
-        self.assertIn("1.0", widget.item(0).text())
+        self.assertEqual(tuple(widget.item(0).data(final_views.LOG_REQUEST_FIELDS_ROLE)),
+                         ("—", "—", "成功", "1.0 秒"))
+
+    def test_request_headers_align_and_long_names_keep_one_row(self):
+        name = "long-upstream-model-name-" * 4
+        provider = "用于验证悬停查看全名的模型供应商"
+        event = dict(SHORT_EVENT, request_result=dict(SHORT_EVENT["request_result"],
+                                                      model=name, provider=provider))
+        widget = self._render([event])
+        item = widget.item(0)
+        self.assertEqual(item.sizeHint().height(), final_views.LOG_ROW_HEIGHT)
+        self.assertIn(name, item.toolTip())
+        self.assertIn(provider, item.toolTip())
+        header = self.page.log_header
+        labels = {child.text(): child for child in header.children() if isinstance(child, QLabel)}
+        self.assertEqual(header.x(), widget.x())
+        self.assertEqual(header.geometry().bottom() + 1, widget.y())
+        self.assertEqual([title for title, *_ in final_views.LOG_COLUMNS], ["时间", "模型", "供应商", "状态", "用时"])
+        for title, x, width, alignment in final_views.LOG_COLUMNS:
+            self.assertEqual(labels[title].x(), x)
+            self.assertEqual(labels[title].width(), width)
+            self.assertTrue(labels[title].alignment() & alignment)
 
     def test_long_message_is_not_clipped(self):
         # 宽度必须按宿主字体实测来定：既让短行放得下，又让长报错必然放不下。
@@ -117,6 +138,7 @@ class LogRowTests(unittest.TestCase):
         widget = self._render([SHORT_EVENT, LONG_EVENT], width=width)
         # 列表最新在上：第二个事件（长报错）应排在第 0 行。
         self.assertEqual(widget.item(0).data(final_views.LOG_MESSAGE_ROLE), LONG_EVENT["message"])
+        self.assertIsNone(widget.item(0).data(final_views.LOG_REQUEST_FIELDS_ROLE))
         self.assertGreater(widget.item(0).sizeHint().height(), final_views.LOG_ROW_HEIGHT,
                            "长报错必须换成多行高度，不能被截断")
         self.assertEqual(widget.item(1).sizeHint().height(), final_views.LOG_ROW_HEIGHT)

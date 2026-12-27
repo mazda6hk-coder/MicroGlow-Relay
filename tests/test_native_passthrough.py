@@ -398,8 +398,11 @@ class GatewayPassthroughTests(CodexHomeMixin, unittest.TestCase):
     def test_failed_passthrough_is_counted_in_the_local_log(self):
         """404 也要落本地统计，否则日志页看不到这次失败。"""
         self.settings.upsert(profile(base_url=self.upstream_url, model="deepseek-v4.1-flash"), "sk-test")
+        recorded = threading.Event()
+        self.gateway.subscribe(lambda event: recorded.set() if "request_result" in event else None)
         response = self._post("gpt-5.6-sol")
         self.assertEqual(response.status_code, 404)
+        self.assertTrue(recorded.wait(5), "请求结束后应记录 404")
         rows = self.gateway.activity.recent(5)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["status"], 404)

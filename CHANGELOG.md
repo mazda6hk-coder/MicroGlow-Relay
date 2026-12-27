@@ -3,6 +3,13 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.1] - 2026-12-28
+
+### Fixed
+
+- Requests use healthy channels from the selected provider first. An identically named model from another provider is used when the selected provider has no healthy eligible channel.
+- A successful recovery probe restores preference within its own provider configuration and preserves requests explicitly directed to other providers.
+
 ## [2.0] - 2026-12-28
 
 ### Added

@@ -39,6 +39,7 @@ def profile(url, model="demo-model", **details):
 class FakeResponses:
     def __init__(self, mode):
         self.mode = mode
+        self.status = 200
         self.requests = []
         self.auth_headers = []
         outer = self
@@ -51,6 +52,16 @@ class FakeResponses:
                 size = int(self.headers.get("Content-Length") or 0)
                 outer.requests.append(json.loads(self.rfile.read(size)))
                 outer.auth_headers.append(self.headers.get("Authorization"))
+                if outer.status != 200:
+                    body = json.dumps({"error": {"message": "synthetic status"}}).encode()
+                    self.send_response(outer.status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Retry-After", "120")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    self.close_connection = True
+                    return
                 if outer.mode == "created-only":
                     events = [{"type": "response.created", "response": {
                         "id": "failed-primary", "status": "in_progress"}}]
@@ -244,9 +255,27 @@ class SameModelKeyTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_peer_channel_carries_its_own_api_key(self):
+        """健康请求不再随机落到备用渠道；触发 A 故障后才切 B，且 B 用自己的渠道 key。"""
         def second(population, weights=None, **_kwargs):
             return [population[-1]]
 
+        # 1) A 全程健康时，即使随机桩想挑最后一个，首轮也只能在 A 的渠道里挑（A 只有 1 个渠道）。
+        with patch("channels.random.choices", side_effect=second):
+            healthy = httpx.post(
+                self.url, headers=self.auth, timeout=30, trust_env=False,
+                json={"model": self.first_id,
+                      "input": [{"role": "user", "content": [
+                          {"type": "input_text", "text": "ping"}]}],
+                      "stream": False})
+        self.assertEqual(healthy.status_code, 200, healthy.text)
+        self.assertEqual(len(self.primary.auth_headers), 1)
+        self.assertEqual(self.primary.auth_headers[0], "Bearer sk-primary")
+        self.assertEqual(self.backup.requests, [], "健康首轮不得因为随机抽到备用组就去 B")
+
+        # 2) 真实触发 A 的 429（Retry-After 超过上限 → 渠道内不重试）切到 B，
+        #    B 有两个渠道，second 桩选中 B 的渠道 1（backup.url），应带 B 的渠道 1 密钥 sk-backup。
+        self.primary.status = 429
+        self.enterContext(patch.object(self.gateway, "recover_channels"))
         with patch("channels.random.choices", side_effect=second), patch(
                 "storage.unprotect", wraps=unprotect) as decrypt:
             response = httpx.post(
@@ -254,12 +283,14 @@ class SameModelKeyTests(unittest.TestCase):
                 json={"model": self.first_id,
                       "input": [{"role": "user", "content": [
                           {"type": "input_text", "text": "ping"}]}],
-                      "stream": True})
+                      "stream": False})
         self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(len(self.backup.requests), 1, "请求应被路由到同名备用渠道")
-        self.assertEqual(self.backup.auth_headers[-1], "Bearer sk-backup")
-        self.assertEqual(self.primary.auth_headers, [])
-        self.assertEqual(decrypt.call_count, 1)
+        self.assertEqual(len(self.backup.requests), 1, "A 故障且通道内无其它健康渠道后才走同名备用渠道")
+        self.assertEqual(self.backup.auth_headers, ["Bearer sk-backup"])
+        # primary 收到的两次真实上游请求（A 的健康首请求 + A 的 429 失败请求）都只能用 A 的 key。
+        self.assertEqual(self.primary.auth_headers, ["Bearer sk-primary", "Bearer sk-primary"])
+        # 只解密实际尝试的渠道：A 的渠道 0 与 B 的渠道 1（B 的渠道 0 未尝试，不解密）。
+        self.assertEqual(decrypt.call_count, 2)
 
 
 if __name__ == "__main__":

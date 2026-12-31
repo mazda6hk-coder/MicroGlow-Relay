@@ -4,10 +4,10 @@
 
 Documentation site: https://mazda6hk-coder.github.io/MicroGlow-Relay/
 
-**[Download Relay 2.1 for Windows and Linux](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v2.1)**
+**[Download Relay 2.11 for Windows and Linux](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v2.11)**
 · [Source](#from-source) · [Docs](https://mazda6hk-coder.github.io/MicroGlow-Relay/)
 <sub>Unsigned installer: Windows may show a SmartScreen warning. Verify the SHA-256 on the
-[release page](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v2.1).</sub>
+[release page](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v2.11).</sub>
 
 A local AI model gateway for Windows. Relay listens on `127.0.0.1:4141` and lets
 Codex (OpenAI Responses) and Claude Code (Anthropic Messages) reach third-party
@@ -17,7 +17,7 @@ channel failover handled quietly.
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-4a5a68?style=flat-square)](#platform-and-requirements)
 [![License](https://img.shields.io/badge/license-Apache--2.0-4a5a68?style=flat-square)](LICENSE)
 [![Languages](https://img.shields.io/badge/interface-8%20languages-4a5a68?style=flat-square)](#interface)
-[![Version](https://img.shields.io/badge/version-2.1-4a5a68?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-2.11-4a5a68?style=flat-square)](CHANGELOG.md)
 
 [![Stars](https://img.shields.io/github/stars/mazda6hk-coder/MicroGlow-Relay?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/stargazers)
 [![Downloads](https://img.shields.io/github/downloads/mazda6hk-coder/MicroGlow-Relay/total?style=flat-square&color=6a7f93)](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases)
@@ -50,7 +50,7 @@ resets.
 ## Install
 
 Download the installer from the
-[Releases page](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v2.1),
+[Releases page](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/tag/v2.11),
 or install it with the Windows Package Manager:
 
 ```powershell
@@ -59,7 +59,7 @@ winget install MicroGlow.MicroGlowRelay
 
 The installer is not code-signed, so Windows may show a SmartScreen prompt.
 Verify the download against
-[SHA256SUMS-2.1.txt](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/download/v2.1/SHA256SUMS-2.1.txt).
+[SHA256SUMS-2.11.txt](https://github.com/mazda6hk-coder/MicroGlow-Relay/releases/download/v2.11/SHA256SUMS-2.11.txt).
 
 ## Quick start
 

@@ -34,6 +34,11 @@ REMOVED_KEYS = (
     "model_auto_compact_token_limit",
 )
 
+# Codex 客户端自己会回写的键：在 /model 选择器里换模型，Codex 会把所选 slug
+# 记进 config.toml 的 model；网页搜索开关同理。它们是会话/偏好层，不代表
+# 脱离 Relay —— 判定「接入是否生效」只认路由相关键，这些不计入指纹。
+DRIFT_EXEMPT_KEYS = ("model", "web_search")
+
 
 def codex_home() -> Path:
     return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -346,6 +351,8 @@ def integration_status(settings) -> str:
     except tomllib.TOMLDecodeError:
         return STATUS_DRIFTED
     for key, value in applied.items():
+        if key in DRIFT_EXEMPT_KEYS:
+            continue
         if parsed.get(key) != value:
             return STATUS_DRIFTED
     if view["provider_table"] != receipt.get("provider"):
@@ -368,7 +375,8 @@ def integration_conflicts(settings) -> list[str]:
     except tomllib.TOMLDecodeError:
         return ["config.toml"]
     conflicts = [
-        key for key, value in (receipt.get("applied") or {}).items() if parsed.get(key) != value
+        key for key, value in (receipt.get("applied") or {}).items()
+        if key not in DRIFT_EXEMPT_KEYS and parsed.get(key) != value
     ]
     receipt_provider_id = str((receipt.get("applied") or {}).get("model_provider") or PROVIDER_ID)
     providers = parsed.get("model_providers")

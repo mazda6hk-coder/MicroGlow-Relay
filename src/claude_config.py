@@ -53,6 +53,11 @@ ENV_KEYS = (
 )
 MANAGED_KEYS = ("model",)
 
+# `model` 是 Claude Code 的会话级入口：会话里 /model <配置id> 或在 settings.json
+# 里改它 = 独立选择模型，Relay 照样按配置 id 路由 —— 不构成脱离 Relay。
+# 接入指纹只认路由相关的 env 键（base_url / token 等）。
+DRIFT_EXEMPT_KEYS = ("model",)
+
 
 def claude_home() -> Path:
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
@@ -173,6 +178,8 @@ def integration_status(settings) -> str:
     parsed = _read_json(view["path"])
     env = parsed.get("env") if isinstance(parsed.get("env"), dict) else {}
     for key in MANAGED_KEYS:
+        if key in DRIFT_EXEMPT_KEYS:
+            continue
         if parsed.get(key) != (applied.get(key)):
             return STATUS_DRIFTED
     applied_env = applied.get("env") or {}
@@ -196,7 +203,8 @@ def integration_conflicts(settings) -> list[str]:
         return ["settings.json"]
     parsed = _read_json(view["path"])
     applied = receipt.get("applied") or {}
-    conflicts = [key for key in MANAGED_KEYS if parsed.get(key) != applied.get(key)]
+    conflicts = [key for key in MANAGED_KEYS
+                 if key not in DRIFT_EXEMPT_KEYS and parsed.get(key) != applied.get(key)]
     env = parsed.get("env") if isinstance(parsed.get("env"), dict) else {}
     applied_env = applied.get("env") or {}
     conflicts.extend(f"env.{key}" for key in ENV_KEYS

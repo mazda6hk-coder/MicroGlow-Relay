@@ -3,6 +3,12 @@
 All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [2.11] - 2026-12-31
+
+### Fixed
+
+- The Codex and Claude connection switches no longer turn off when a session switches to another model in the client. Client-written `model` (and Codex's `web_search`) are excluded from the integration fingerprint; routing-critical keys stay strictly verified.
+
 ## [2.1] - 2026-12-28
 
 ### Fixed

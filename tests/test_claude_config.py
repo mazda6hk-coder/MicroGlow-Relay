@@ -195,15 +195,24 @@ class ClaudeConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "至少一个模型配置"):
             integrate(empty, target=self.target)
 
-    def test_external_edit_is_detected_as_drift(self):
+    def test_switching_model_keeps_integration_active(self):
         self._integrate()
         live = self._live()
         live["model"] = "claude-sonnet-4-5"
         self.target.write_text(json.dumps(live), encoding="utf-8")
-        self.assertEqual(integration_status(self.settings), STATUS_DRIFTED)
-        self.assertEqual(integration_conflicts(self.settings), ["model"])
-        # 用户手动把默认模型改成某条配置 = 独立选择模型，仍然指向 Relay。
+        # 用户手动把默认模型改成某条配置 = 独立选择模型，仍然指向 Relay；
+        # 不能因此把「Claude 接入」判成失效。
+        self.assertEqual(integration_status(self.settings), STATUS_ACTIVE)
+        self.assertEqual(integration_conflicts(self.settings), [])
         self.assertTrue(claude_view(self.settings)["points_to_router"])
+
+    def test_external_edit_is_detected_as_drift(self):
+        self._integrate()
+        live = self._live()
+        live["env"]["ANTHROPIC_BASE_URL"] = "http://evil.example.com"
+        self.target.write_text(json.dumps(live), encoding="utf-8")
+        self.assertEqual(integration_status(self.settings), STATUS_DRIFTED)
+        self.assertIn("env.ANTHROPIC_BASE_URL", integration_conflicts(self.settings))
 
     def test_missing_file_is_drifted(self):
         self._integrate()
